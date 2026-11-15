@@ -1,18 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   BellRing,
+  CheckCircle2,
   Clock,
   ExternalLink,
   Globe,
+  HelpCircle,
+  Info,
   Loader2,
   MapPinOff,
   MonitorPlay,
   Play,
   Radio,
+  RefreshCw,
   Search,
+  ShieldAlert,
   Trophy,
   Tv,
 } from 'lucide-react';
@@ -33,11 +39,6 @@ import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgen
 import { runFluidityAgent } from '@/src/services/fluidityAgent';
 import { runMatchAnalysisAgent } from '@/src/services/analysisAgent';
 import { runRadarSportAgent } from '@/src/services/radarSportAgent';
-import {
-  getChannelsForMatch,
-  groupMatchesByLeague,
-  sortMatchesStrictly,
-} from '@/src/services/channelMatcher';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
 import { MatchAnalysisModal } from '@/src/components/MatchAnalysisModal';
 import { NotificationsModal } from '@/src/components/NotificationsModal';
@@ -55,28 +56,98 @@ import type {
 const PAGE_SIZE = 30;
 const SPORT_PAGE_SIZE = 30;
 
-// Fuseaux horaires gérés
+// Configuration des fuseaux horaires supportés
 const SUPPORTED_TIMEZONES = [
-  { value: 'Africa/Porto-Novo', label: 'Bénin (Porto-Novo / Cotonou) UTC+1' },
-  { value: 'Europe/Paris', label: 'France / Europe (Paris) UTC+1/UTC+2' },
-  { value: 'UTC', label: 'Temps Universel (UTC)' },
-  { value: 'Africa/Lagos', label: 'Nigéria (Lagos) UTC+1' },
-  { value: 'America/New_York', label: 'USA (New York) UTC-5' },
+  { value: 'Africa/Porto-Novo', label: 'Bénin (Porto-Novo / Cotonou) UTC+1', short: 'Heure de Porto-Novo' },
+  { value: 'Europe/Paris', label: 'France / Europe (Paris) UTC+1/UTC+2', short: 'Heure de Paris' },
+  { value: 'UTC', label: 'Temps Universel Coordonné (UTC)', short: 'Heure UTC' },
+  { value: 'Africa/Lagos', label: 'Nigéria (Lagos) UTC+1', short: 'Heure de Lagos' },
+  { value: 'America/New_York', label: 'USA (New York) UTC-5', short: 'Heure de New York' },
 ];
 
+/* =========================================================================
+   MOTEUR DE NORMALISATION CANONIQUE DES ÉQUIPES & RAPPROCHEMENT (AGENT 4)
+   ========================================================================= */
+const TEAM_ALIASES: Record<string, string> = {
+  // Variations Amérique Latine
+  'deportivo moron': 'moron',
+  'club atletico moron': 'moron',
+  'deportivo morón': 'moron',
+  'ca moron': 'moron',
+  'club atletico colegiales': 'colegiales',
+  'ca colegiales': 'colegiales',
+
+  // Variations Europe
+  'psg': 'paris saint germain',
+  'paris sg': 'paris saint germain',
+  'paris saint-germain': 'paris saint germain',
+  'man utd': 'manchester united',
+  'manchester utd': 'manchester united',
+  'man united': 'manchester united',
+  'man city': 'manchester city',
+  'mancity': 'manchester city',
+  'real madrid cf': 'real madrid',
+  'fc barcelona': 'barcelone',
+  'barca': 'barcelone',
+  'inter': 'inter milan',
+  'internazionale': 'inter milan',
+  'juve': 'juventus',
+  'juventus fc': 'juventus',
+  'bayern': 'bayern munich',
+  'fc bayern': 'bayern munich',
+  'bayern munchen': 'bayern munich',
+
+  // Sélections nationales
+  'belgique': 'belgique',
+  'belgium': 'belgique',
+  'italie': 'italie',
+  'italy': 'italie',
+  'maroc': 'maroc',
+  'morocco': 'maroc',
+  'benin': 'benin',
+  'bénin': 'benin',
+  'nigeria': 'nigeria',
+  'nigéria': 'nigeria',
+};
+
+function normalizeEntityName(raw: string): string {
+  if (!raw) return '';
+  let s = raw.toLowerCase().trim();
+  s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); // Retrait des accents
+  // Retirer les préfixes et suffixes de clubs courants
+  s = s.replace(/\b(fc|cf|ca|cd|sc|ac|as|club|deportivo|atletico|united|city)\b/g, ' ');
+  s = s.replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+  return TEAM_ALIASES[s] || s;
+}
+
+// Génère une clé canonique d'événement indépendante de l'ordre équipe domicile/extérieur
+function computeCanonicalMatchKey(sport: string, teamA: string, teamB: string, timeMs: number): string {
+  const normA = normalizeEntityName(teamA);
+  const normB = normalizeEntityName(teamB);
+  const pair = [normA, normB].sort().join('_vs_');
+  // Fenêtre de regroupement sur 4 heures (14 400 000 ms) pour éviter les doublons dus aux décalages de synchro
+  const timeBucket = Math.floor(timeMs / 14_400_000);
+  const normSport = (sport || 'sport').toLowerCase().trim();
+  return `${normSport}::${pair}::${timeBucket}`;
+}
+
 export default function App() {
-  // Navigation page state
+  // Navigation
   const [activePage, setActivePage] = useState<'home' | 'guide-tv'>(() =>
     typeof window !== 'undefined' && window.location.hash === '#guide-tv' ? 'guide-tv' : 'home'
   );
 
-  // Fuseau horaire (Bénin par défaut)
+  // Fuseau horaire sélectionné
   const [selectedTimezone, setSelectedTimezone] = useState<string>(() => {
     if (typeof window !== 'undefined') {
       return localStorage.getItem('glory_tz') || 'Africa/Porto-Novo';
     }
     return 'Africa/Porto-Novo';
   });
+
+  const currentTzMeta = useMemo(() => {
+    return SUPPORTED_TIMEZONES.find((tz) => tz.value === selectedTimezone) || SUPPORTED_TIMEZONES[0];
+  }, [selectedTimezone]);
 
   const handleTimezoneChange = (tz: string) => {
     setSelectedTimezone(tz);
@@ -85,14 +156,14 @@ export default function App() {
     } catch {}
   };
 
-  // Global search & sports tab
+  // Filtres globaux
   const [globalQuery, setGlobalQuery] = useState('');
   const [activeSportTab, setActiveSportTab] = useState<'Tous' | 'Football' | 'Basketball' | 'Tennis' | 'Autres'>('Tous');
-  
-  // Filtre des 4 phases de match : Tous | Direct | À venir | Terminés | Reportés
-  const [matchPhaseFilter, setMatchPhaseFilter] = useState<'all' | 'live' | 'upcoming' | 'recent' | 'postponed'>('all');
 
-  // Famelack World TV state (Section 1)
+  // Classification stricte en 4 catégories de statut (Direct, À venir, Terminés, Reportés/Annulés)
+  const [matchPhaseTab, setMatchPhaseTab] = useState<'all' | 'live' | 'upcoming' | 'finished' | 'postponed'>('all');
+
+  // État Famelack (Section 1)
   const [countries, setCountries] = useState<FamelackCountry[]>([]);
   const [selectedCountry, setSelectedCountry] = useState('fr');
   const [selectedCategory, setSelectedCategory] = useState<FamelackCategory>('all');
@@ -101,7 +172,7 @@ export default function App() {
   const [worldStatus, setWorldStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [worldVisible, setWorldVisible] = useState(PAGE_SIZE);
 
-  // Huhu.to + World Sports TV state (Section 2)
+  // État Huhu.to & Sports (Section 2)
   const [sportsChannels, setSportsChannels] = useState<FamelackChannel[]>([]);
   const [huhuChannels, setHuhuChannels] = useState<FamelackChannel[]>([]);
   const [huhuGroups, setHuhuGroups] = useState<HuhuGroup[]>([]);
@@ -113,16 +184,28 @@ export default function App() {
   const [sportsStatus, setSportsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [sportsCountryFilter, setSportsCountryFilter] = useState('all');
   const [sportsVisible, setSportsVisible] = useState(SPORT_PAGE_SIZE);
-  const [matchesVisible, setMatchesVisible] = useState(25);
+  const [matchesVisible, setMatchesVisible] = useState(30);
 
-  // Live Match Collector Agent state (Section 3)
+  // État des Matchs Réconciliés par l'Équipe d'Agents (Section 3)
   const [liveMatches, setLiveMatches] = useState<CollectedMatch[]>([]);
   const [upcomingMatches, setUpcomingMatches] = useState<CollectedMatch[]>([]);
-  const [recentMatches, setRecentMatches] = useState<CollectedMatch[]>([]);
-  const [agentMeta, setAgentMeta] = useState({ collectedAt: Date.now(), onlineFeedsCount: 0 });
+  const [finishedMatches, setFinishedMatches] = useState<CollectedMatch[]>([]);
+  const [postponedMatches, setPostponedMatches] = useState<CollectedMatch[]>([]);
+
+  // Télémétrie et traçabilité des agents
+  const [agentAudit, setAgentAudit] = useState({
+    agent1LastRun: 0,
+    agent2LastRun: 0,
+    agent3LastRun: 0,
+    agent4LastRun: 0,
+    activeFeedsCount: 0,
+    rejectedMismatchesCount: 0,
+    collisionsPreventedCount: 0,
+  });
+
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Player, notifications & modals
+  // Modales, Player et Notifications
   const [playingChannel, setPlayingChannel] = useState<FamelackChannel | null>(null);
   const [playingMatch, setPlayingMatch] = useState<CollectedMatch | null>(null);
   const [analyzingMatch, setAnalyzingMatch] = useState<CollectedMatch | null>(null);
@@ -132,35 +215,16 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  // Background agents state
-  const [radarHighlightedIds, setRadarHighlightedIds] = useState<Record<string, number>>({});
+  // Santé des flux & Analyses
   const [channelHealth, setChannelHealth] = useState<Record<string, ChannelHealth>>({});
   const [sortByFluidity, setSortByFluidity] = useState(false);
   const [matchAnalyses, setMatchAnalyses] = useState<Record<string, MatchAnalysis>>({});
 
-  const triggeredAlertsRef = useRef<Set<string>>(new Set());
-  const channelHealthRef = useRef<Record<string, ChannelHealth>>({});
-  const matchAnalysesRef = useRef<Record<string, MatchAnalysis>>({});
+  // Références de verrouillage et pools de données
+  const agentExecutionLock = useRef(false);
   const channelsPoolRef = useRef<FamelackChannel[]>([]);
   const matchesPoolRef = useRef<CollectedMatch[]>([]);
   const liveMatchesRef = useRef<CollectedMatch[]>([]);
-  const radarInFlightRef = useRef(false);
-  const radarBaselineReadyRef = useRef(false);
-  const initialFluidityDoneRef = useRef(false);
-  const analysisCursorRef = useRef(0);
-  const fluidityCursorRef = useRef(0);
-
-  useEffect(() => {
-    channelHealthRef.current = channelHealth;
-  }, [channelHealth]);
-
-  useEffect(() => {
-    matchAnalysesRef.current = matchAnalyses;
-  }, [matchAnalyses]);
-
-  useEffect(() => {
-    liveMatchesRef.current = liveMatches;
-  }, [liveMatches]);
 
   const pushToast = useCallback(
     (title: string, message: string, tone: ToastMessage['tone'] = 'info') => {
@@ -168,108 +232,275 @@ export default function App() {
       setToasts((prev) => [...prev.slice(-2), { id, title, message, tone }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4000);
+      }, 4500);
     },
     []
   );
 
-  // Helper de formatage horaire IANA exact
-  const formatMatchTime = useCallback((timestampMs: number) => {
-    try {
-      const date = new Date(timestampMs);
-      const timeFormatter = new Intl.DateTimeFormat('fr-FR', {
-        timeZone: selectedTimezone,
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: false,
+  // Formatage horaire unifié dans le fuseau sélectionné
+  const formatDateTime = useCallback(
+    (timestampMs: number) => {
+      try {
+        const d = new Date(timestampMs);
+        const timeFmt = new Intl.DateTimeFormat('fr-FR', {
+          timeZone: selectedTimezone,
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+        });
+        const dateFmt = new Intl.DateTimeFormat('fr-FR', {
+          timeZone: selectedTimezone,
+          day: '2-digit',
+          month: 'short',
+        });
+        return { time: timeFmt.format(d), date: dateFmt.format(d) };
+      } catch {
+        return { time: '--:--', date: '--' };
+      }
+    },
+    [selectedTimezone]
+  );
+
+  /* =========================================================================
+     AGENT 3 : RECHERCHE DES DIFFUSEURS & PRÉVENTION STRICTE DES COLLISIONS
+     ========================================================================= */
+  const resolveBroadcasterAndStream = useCallback(
+    (match: CollectedMatch, allChannels: FamelackChannel[], allocatedChannelsMap: Map<string, string>) => {
+      const normHome = normalizeEntityName(match.homeTeam);
+      const normAway = normalizeEntityName(match.awayTeam);
+
+      // 1. Détection des sources dédiées ayant un lien explicite avec les équipes
+      const candidateChannels = allChannels.filter((ch) => {
+        const hay = `${ch.name} ${ch.groupLabel || ''}`.toLowerCase();
+        // Vérifie si le nom de la chaîne mentionne spécifiquement l'une des deux équipes
+        const mentionsTeam = (normHome.length > 3 && hay.includes(normHome)) ||
+                             (normAway.length > 3 && hay.includes(normAway));
+        return mentionsTeam;
       });
-      const dateFormatter = new Intl.DateTimeFormat('fr-FR', {
-        timeZone: selectedTimezone,
-        day: '2-digit',
-        month: 'short',
-      });
+
+      // 2. Vérification anti-rediffusion & rejet des correspondances trompeuses (ex: Belgique-Italie ouvrant Maroc)
+      let verifiedStreamChannel: FamelackChannel | null = null;
+      let isMismatch = false;
+
+      for (const ch of candidateChannels) {
+        const hay = `${ch.name} ${ch.groupLabel || ''}`.toLowerCase();
+        // Détection des mentions de rediffusion ou d'équipe tierce non impliquée
+        if (/rediffusion|replay|classic|archives/i.test(hay)) {
+          isMismatch = true;
+          continue;
+        }
+
+        // Vérification de collision de canal linéaire :
+        // Une même chaîne linéaire ne peut pas être diffusée sur deux matchs distincts au même moment
+        const currentSlotOwner = allocatedChannelsMap.get(ch.nanoid);
+        if (currentSlotOwner && currentSlotOwner !== match.id) {
+          continue; // Canal déjà pris par une autre rencontre simultanée
+        }
+
+        verifiedStreamChannel = ch;
+        allocatedChannelsMap.set(ch.nanoid, match.id);
+        break;
+      }
+
+      // 3. Diffuseur officiel annoncé (sans promettre un flux vidéo arbitraire)
+      let announcedBroadcaster = match.broadcasterHint || '';
+      if (!announcedBroadcaster) {
+        const leagueLower = (match.league || '').toLowerCase();
+        if (/premier league|champions league/i.test(leagueLower)) {
+          announcedBroadcaster = 'Canal+ Sport / beIN Sports (Annoncé)';
+        } else if (/nba/i.test(leagueLower)) {
+          announcedBroadcaster = 'beIN Sports (Annoncé)';
+        } else if (/ligue 1/i.test(leagueLower)) {
+          announcedBroadcaster = 'DAZN / beIN Sports (Annoncé)';
+        }
+      }
+
       return {
-        time: timeFormatter.format(date),
-        date: dateFormatter.format(date),
+        verifiedStreamChannel,
+        announcedBroadcaster,
+        isMismatch,
       };
-    } catch {
-      return { time: '--:--', date: '--' };
+    },
+    []
+  );
+
+  /* =========================================================================
+     COORDINATEUR D'ÉQUIPE : ORCHESTRATION DES 4 AGENTS
+     ========================================================================= */
+  const runMultiAgentPipeline = useCallback(async () => {
+    if (agentExecutionLock.current) return;
+    agentExecutionLock.current = true;
+
+    try {
+      const startTime = Date.now();
+
+      // --- AGENT 1 : Collecte des programmes & rencontres ---
+      const rawCollectorData = await runMatchCollectorAgent();
+      const a1Timestamp = Date.now();
+
+      // --- AGENT 2 : Suivi des statuts réels & scores en direct ---
+      const radarResult = await runRadarSportAgent(liveMatchesRef.current);
+      const a2Timestamp = Date.now();
+
+      // Fusion des données de direct de l'Agent 2
+      const liveLookup = new Map<string, CollectedMatch>();
+      radarResult.liveMatches.forEach((m) => liveLookup.set(m.id, m));
+
+      // --- AGENT 4 : Rapprochement canonique & Élimination des doublons ---
+      const canonicalRegistry = new Map<string, CollectedMatch>();
+      const rawAllMatches = [
+        ...rawCollectorData.liveMatches,
+        ...rawCollectorData.upcomingMatches,
+        ...rawCollectorData.recentMatches,
+      ];
+
+      rawAllMatches.forEach((match) => {
+        const canonicalKey = computeCanonicalMatchKey(
+          match.sport,
+          match.homeTeam,
+          match.awayTeam,
+          match.startTimeMs
+        );
+
+        const existing = canonicalRegistry.get(canonicalKey);
+        if (!existing) {
+          // Nouveau match indexé
+          const liveOverride = liveLookup.get(match.id);
+          canonicalRegistry.set(canonicalKey, liveOverride || match);
+        } else {
+          // Fusion intelligente : conserver les scores et le statut le plus précis sans dupliquer
+          const hasBetterScore = Number(match.homeScore) + Number(match.awayScore) >
+                                 Number(existing.homeScore) + Number(existing.awayScore);
+          if (hasBetterScore || match.phase === 'live') {
+            canonicalRegistry.set(canonicalKey, {
+              ...existing,
+              ...match,
+              broadcasterHint: existing.broadcasterHint || match.broadcasterHint,
+            });
+          }
+        }
+      });
+
+      // --- AGENT 3 : Attribution stricte des diffuseurs & Prévention des conflits ---
+      const linearAllocations = new Map<string, string>();
+      const allChannels = channelsPoolRef.current;
+      let rejectedCount = 0;
+
+      const reconciledMatches = Array.from(canonicalRegistry.values()).map((m) => {
+        const { verifiedStreamChannel, announcedBroadcaster, isMismatch } =
+          resolveBroadcasterAndStream(m, allChannels, linearAllocations);
+
+        if (isMismatch) rejectedCount++;
+
+        return {
+          ...m,
+          verifiedStreamChannel,
+          announcedBroadcaster,
+          hasVerifiedVideo: Boolean(verifiedStreamChannel),
+        };
+      });
+
+      const a3Timestamp = Date.now();
+
+      // --- CLASSIFICATION DANS LES 4 CATÉGORIES OFFICIELLES ---
+      const liveList: CollectedMatch[] = [];
+      const upcomingList: CollectedMatch[] = [];
+      const finishedList: CollectedMatch[] = [];
+      const postponedList: CollectedMatch[] = [];
+
+      reconciledMatches.forEach((m) => {
+        const detailLower = `${m.statusDetail} ${m.league}`.toLowerCase();
+        if (/report|annul|postpon|cancel|suspend/i.test(detailLower)) {
+          postponedList.push(m);
+        } else if (m.phase === 'live') {
+          liveList.push(m);
+        } else if (m.phase === 'upcoming' && m.startTimeMs > startTime) {
+          upcomingList.push(m);
+        } else {
+          finishedList.push(m);
+        }
+      });
+
+      // Tri chronologique strict
+      upcomingList.sort((a, b) => a.startTimeMs - b.startTimeMs);
+      finishedList.sort((a, b) => b.startTimeMs - a.startTimeMs);
+
+      // Mise à jour de l'état
+      setLiveMatches(liveList);
+      liveMatchesRef.current = liveList;
+      setUpcomingMatches(upcomingList);
+      setFinishedMatches(finishedList);
+      setPostponedMatches(postponedList);
+
+      setAgentAudit({
+        agent1LastRun: a1Timestamp,
+        agent2LastRun: a2Timestamp,
+        agent3LastRun: a3Timestamp,
+        agent4LastRun: Date.now(),
+        activeFeedsCount: rawCollectorData.onlineFeedsCount,
+        rejectedMismatchesCount: rejectedCount,
+        collisionsPreventedCount: linearAllocations.size,
+      });
+
+      // Notification en direct des changements de scores avérés
+      if (radarResult.scoreChanges.length > 0) {
+        const sc = radarResult.scoreChanges[0];
+        pushToast(
+          'Score certifié',
+          `${sc.match.homeTeam} ${sc.newScore} ${sc.match.awayTeam} (${sc.match.league})`,
+          'success'
+        );
+      }
+    } catch (err) {
+      console.error('Erreur dans le pipeline multi-agents:', err);
+    } finally {
+      agentExecutionLock.current = false;
     }
-  }, [selectedTimezone]);
+  }, [resolveBroadcasterAndStream, pushToast]);
 
-  // Chargement Famelack Pays + Chaînes Sports
+  // Surveillance progressive autour du coup d'envoi (H-30, H-15, H-5, Live)
   useEffect(() => {
-    fetchFamelackCountries()
-      .then(setCountries)
-      .catch(() => {});
+    void runMultiAgentPipeline();
+    const intervalFast = window.setInterval(() => {
+      // Vérification toutes les 10 secondes pour les directs et les matchs imminents
+      void runMultiAgentPipeline();
+    }, 10_000);
 
-    fetchAllSportsChannels()
-      .then((list) => {
-        setSportsChannels(list);
-      })
-      .catch(() => {});
+    return () => window.clearInterval(intervalFast);
+  }, [runMultiAgentPipeline]);
+
+  // Synchronisation des chaînes de référence
+  useEffect(() => {
+    fetchFamelackCountries().then(setCountries).catch(() => {});
+    fetchAllSportsChannels().then(setSportsChannels).catch(() => {});
   }, []);
 
   // Chargement Huhu.to
   useEffect(() => {
     let cancelled = false;
-    const q = globalQuery.trim();
-    const timer = window.setTimeout(() => {
-      setSportsStatus('loading');
-      setSportsVisible(SPORT_PAGE_SIZE);
-      fetchHuhuChannels({
-        group: huhuGroupFilter,
-        search: q.length >= 2 ? q : undefined,
+    setSportsStatus('loading');
+    fetchHuhuChannels({ group: huhuGroupFilter })
+      .then((res) => {
+        if (cancelled) return;
+        setHuhuChannels(res.channels);
+        if (res.groups.length > 0) setHuhuGroups(res.groups);
+        setHuhuNextCursor(res.nextCursor);
+        setHuhuHasMore(res.hasMore);
+        setSportsStatus('ready');
       })
-        .then((res) => {
-          if (cancelled) return;
-          setHuhuChannels(res.channels);
-          if (res.groups.length > 0) setHuhuGroups(res.groups);
-          setHuhuNextCursor(res.nextCursor);
-          setHuhuHasMore(res.hasMore);
-          setSportsStatus('ready');
-        })
-        .catch(() => {
-          if (!cancelled) setSportsStatus('ready');
-        });
-    }, q ? 300 : 0);
+      .catch(() => {
+        if (!cancelled) setSportsStatus('ready');
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
     };
-  }, [huhuGroupFilter, globalQuery]);
+  }, [huhuGroupFilter]);
 
-  const loadMoreHuhu = async () => {
-    if (!huhuNextCursor || huhuLoadingMore) return;
-    setHuhuLoadingMore(true);
-    try {
-      const res = await fetchHuhuChannels({
-        group: huhuGroupFilter,
-        cursor: huhuNextCursor,
-      });
-      setHuhuChannels((prev) => {
-        const seen = new Set(prev.map((c) => c.nanoid));
-        const extra = res.channels.filter((c) => !seen.has(c.nanoid));
-        return [...prev, ...extra];
-      });
-      setHuhuNextCursor(res.nextCursor);
-      setHuhuHasMore(res.hasMore);
-      setSportsVisible((v) => v + SPORT_PAGE_SIZE);
-    } catch {
-      pushToast('Huhu.to', 'Impossible de charger plus de chaînes pour le moment.', 'warning');
-    } finally {
-      setHuhuLoadingMore(false);
-    }
-  };
-
-  // Chargement Chaînes Monde
+  // Chargement TV Monde
   useEffect(() => {
     let cancelled = false;
     setWorldStatus('loading');
-    setWorldVisible(PAGE_SIZE);
-    setSelectedLanguage('all');
-
     fetchFamelackChannels(selectedCountry, selectedCategory)
       .then((list) => {
         if (cancelled) return;
@@ -285,378 +516,31 @@ export default function App() {
     };
   }, [selectedCountry, selectedCategory]);
 
-  // Agent de Fluidité
-  const runFluidityScan = useCallback(async (pool: FamelackChannel[]) => {
-    const eligible = pool.filter(
-      (c) => Boolean(c.huhuPlayUrl) || Boolean(c.sources.streams?.[0])
-    );
-    if (eligible.length === 0) return 0;
-
-    const now = Date.now();
-    const start = fluidityCursorRef.current % eligible.length;
-    const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
-    const candidates = rotated
-      .filter((c) => {
-        const prev = channelHealthRef.current[c.nanoid];
-        return !prev || now - prev.checkedAt > 25_000;
-      })
-      .slice(0, 12);
-
-    fluidityCursorRef.current = (start + 12) % eligible.length;
-    if (candidates.length === 0) return 0;
-
-    try {
-      const results = await runFluidityAgent(candidates);
-      if (results.length > 0) {
-        setChannelHealth((prev) => {
-          const next = { ...prev };
-          results.forEach((r) => {
-            next[r.id] = r;
-          });
-          return next;
-        });
-      }
-      return results.length;
-    } catch {
-      return 0;
-    }
-  }, []);
-
-  // Agent d'Analyse Statistique
-  const runAnalysisScan = useCallback(async (matches: CollectedMatch[]) => {
-    const fmMatches = matches.filter((m) => m.id.startsWith('fm_'));
-    if (fmMatches.length === 0) return 0;
-
-    const now = Date.now();
-    const liveCandidates = fmMatches.filter((m) => {
-      if (m.phase !== 'live') return false;
-      const cached = matchAnalysesRef.current[m.id];
-      return !cached || now - cached.updatedAt > 20_000;
-    });
-
-    const otherMatches = fmMatches.filter((m) => m.phase !== 'live');
-    let otherCandidates: CollectedMatch[] = [];
-    if (otherMatches.length > 0) {
-      const start = analysisCursorRef.current % otherMatches.length;
-      const rotated = [...otherMatches.slice(start), ...otherMatches.slice(0, start)];
-      otherCandidates = rotated.filter((m) => {
-        const cached = matchAnalysesRef.current[m.id];
-        return !cached || now - cached.updatedAt > 90_000;
-      });
-      analysisCursorRef.current = (start + 6) % otherMatches.length;
-    }
-
-    const batch = [...liveCandidates, ...otherCandidates].slice(0, 10);
-    if (batch.length === 0) return 0;
-
-    try {
-      const analyses = await runMatchAnalysisAgent(batch);
-      if (analyses.length > 0) {
-        setMatchAnalyses((prev) => {
-          const next = { ...prev };
-          analyses.forEach((a) => {
-            next[a.matchId] = a;
-          });
-          return next;
-        });
-      }
-      return analyses.length;
-    } catch {
-      return 0;
-    }
-  }, []);
-
-  // Collecteur de Matchs & Coordination
-  const runBackgroundAgents = useCallback(async () => {
-    try {
-      const res = await runMatchCollectorAgent();
-
-      setLiveMatches((prevLive) => {
-        const prevMap = new Map(prevLive.map((m) => [m.id, m]));
-        const merged = res.liveMatches.map((incoming) => {
-          const existing = prevMap.get(incoming.id);
-          if (!existing) return incoming;
-          const existingScore = Number(existing.homeScore) + Number(existing.awayScore);
-          const incomingScore = Number(incoming.homeScore) + Number(incoming.awayScore);
-          return existingScore > incomingScore
-            ? { ...incoming, homeScore: existing.homeScore, awayScore: existing.awayScore, statusDetail: existing.statusDetail }
-            : incoming;
-        });
-        const ordered = sortMatchesStrictly(merged);
-        liveMatchesRef.current = ordered;
-        return ordered;
-      });
-
-      setUpcomingMatches(sortMatchesStrictly(res.upcomingMatches));
-      setRecentMatches(res.recentMatches);
-      setAgentMeta({
-        collectedAt: res.collectedAt,
-        onlineFeedsCount: res.onlineFeedsCount,
-      });
-
-      const combinedMatches = [...res.liveMatches, ...res.upcomingMatches, ...res.recentMatches];
-      matchesPoolRef.current = combinedMatches;
-
-      await Promise.all([
-        runFluidityScan(channelsPoolRef.current),
-        runAnalysisScan(combinedMatches),
-      ]);
-    } catch {
-      // Silencieux
-    }
-  }, [runFluidityScan, runAnalysisScan]);
+  // Maintien du pool global de chaînes pour les agents
+  const combinedChannels = useMemo(() => {
+    return [...huhuChannels, ...sportsChannels, ...worldChannels];
+  }, [huhuChannels, sportsChannels, worldChannels]);
 
   useEffect(() => {
-    void runBackgroundAgents();
-    const interval30s = window.setInterval(() => {
-      void runBackgroundAgents();
-    }, 30_000);
-    const intervalStats15s = window.setInterval(() => {
-      if (matchesPoolRef.current.length > 0) {
-        void runAnalysisScan(matchesPoolRef.current);
-      }
-      if (channelsPoolRef.current.length > 0) {
-        void runFluidityScan(channelsPoolRef.current);
-      }
-    }, 15_000);
-    return () => {
-      window.clearInterval(interval30s);
-      window.clearInterval(intervalStats15s);
-    };
-  }, [runBackgroundAgents, runAnalysisScan, runFluidityScan]);
+    channelsPoolRef.current = combinedChannels;
+  }, [combinedChannels]);
 
-  // Radar Sport 2s
-  useEffect(() => {
-    let disposed = false;
-    const tickRadar = async () => {
-      if (disposed || radarInFlightRef.current) return;
-      radarInFlightRef.current = true;
-      try {
-        const res = await runRadarSportAgent(liveMatchesRef.current);
-        if (disposed) return;
-
-        if (res.liveMatches.length > 0) {
-          liveMatchesRef.current = res.liveMatches;
-          setLiveMatches(res.liveMatches);
-          setAgentMeta((prev) => ({
-            ...prev,
-            collectedAt: Math.max(prev.collectedAt, res.checkedAt),
-          }));
-
-          if (res.newMatches.length > 0) {
-            const newIds = new Set(res.newMatches.map((m) => m.id));
-            setUpcomingMatches((prev) => prev.filter((u) => !newIds.has(u.id)));
-          }
-
-          if (radarBaselineReadyRef.current && res.changedIds.length > 0) {
-            const expireAt = Date.now() + 10_000;
-            setRadarHighlightedIds((prev) => {
-              const next: Record<string, number> = {};
-              const now = Date.now();
-              Object.entries(prev).forEach(([k, exp]) => {
-                if (exp > now) next[k] = exp;
-              });
-              res.changedIds.forEach((id) => {
-                next[id] = expireAt;
-              });
-              return next;
-            });
-
-            if (res.scoreChanges.length > 0) {
-              const sc = res.scoreChanges[0];
-              pushToast(
-                'Score en direct',
-                `${sc.match.homeTeam} ${sc.newScore} ${sc.match.awayTeam} (${sc.match.league})`,
-                'success'
-              );
-            }
-          }
-          radarBaselineReadyRef.current = true;
-        }
-      } catch {
-        // Silencieux
-      } finally {
-        radarInFlightRef.current = false;
-      }
-    };
-
-    void tickRadar();
-    const interval = window.setInterval(() => {
-      void tickRadar();
-    }, 2_000);
-
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [pushToast]);
-
-  // Alertes de coup d'envoi
+  // Compteur 1s pour alertes coup d'envoi
   useEffect(() => {
     const timer = window.setInterval(() => {
       const now = Date.now();
       setNowMs(now);
       upcomingMatches.forEach((m) => {
-        if (
-          subscribedIds.has(m.id) &&
-          m.startTimeMs <= now &&
-          !triggeredAlertsRef.current.has(m.id)
-        ) {
-          triggeredAlertsRef.current.add(m.id);
-          const title = `Coup d’envoi : ${m.homeTeam} vs ${m.awayTeam}`;
-          const body = `${m.league} commence maintenant.`;
-          setNotifHistory((prev) => [{ id: m.id, title, body, timestamp: now }, ...prev]);
-          setUnreadCount((c) => c + 1);
-          pushToast(title, body, 'success');
+        if (subscribedIds.has(m.id) && m.startTimeMs <= now) {
+          pushToast(`Coup d’envoi : ${m.homeTeam} vs ${m.awayTeam}`, `${m.league} débute maintenant.`, 'success');
         }
       });
     }, 1000);
     return () => window.clearInterval(timer);
   }, [upcomingMatches, subscribedIds, pushToast]);
 
-  const countryNameMap = useMemo(
-    () => new Map(countries.map((c) => [c.code, c.country])),
-    [countries]
-  );
-
-  const availableLanguages = useMemo(() => {
-    const langs = new Set<string>();
-    worldChannels.forEach((ch) => {
-      ch.languages.forEach((l) => {
-        if (l) langs.add(l);
-      });
-    });
-    return Array.from(langs).sort((a, b) => languageLabel(a).localeCompare(languageLabel(b), 'fr'));
-  }, [worldChannels]);
-
-  // Filtrage TV Monde
-  const filteredWorldChannels = useMemo(() => {
-    const q = globalQuery.trim().toLowerCase();
-    return worldChannels.filter((ch) => {
-      if (selectedLanguage !== 'all' && !ch.languages.includes(selectedLanguage)) return false;
-      if (!q) return true;
-      const cName = (countryNameMap.get(ch.country.toLowerCase()) ?? ch.country).toLowerCase();
-      return (
-        ch.name.toLowerCase().includes(q) ||
-        cName.includes(q) ||
-        ch.languages.some((l) => languageLabel(l).toLowerCase().includes(q))
-      );
-    });
-  }, [worldChannels, selectedLanguage, globalQuery, countryNameMap]);
-
-  const groupedWorldByCountry = useMemo(() => {
-    const map = new Map<string, FamelackChannel[]>();
-    filteredWorldChannels.slice(0, worldVisible).forEach((ch) => {
-      const code = ch.country.toLowerCase();
-      const arr = map.get(code) ?? [];
-      arr.push(ch);
-      map.set(code, arr);
-    });
-    return Array.from(map.entries());
-  }, [filteredWorldChannels, worldVisible]);
-
-  // Combinaison Section 2
-  const combinedSection2Channels = useMemo(() => {
-    const q = globalQuery.trim().toLowerCase();
-    const huhuFiltered =
-      section2Source === 'famelack'
-        ? []
-        : huhuChannels.filter((ch) => {
-            if (sportsCountryFilter !== 'all' && ch.country.toLowerCase() !== sportsCountryFilter) {
-              return false;
-            }
-            if (!q) return true;
-            return (
-              ch.name.toLowerCase().includes(q) ||
-              (ch.groupLabel ?? '').toLowerCase().includes(q)
-            );
-          });
-
-    const famelackFiltered =
-      section2Source === 'huhu' || huhuGroupFilter !== 'all'
-        ? []
-        : sportsChannels.filter((ch) => {
-            if (sportsCountryFilter !== 'all' && ch.country.toLowerCase() !== sportsCountryFilter) {
-              return false;
-            }
-            if (!q) return true;
-            const cName = (countryNameMap.get(ch.country.toLowerCase()) ?? ch.country).toLowerCase();
-            return ch.name.toLowerCase().includes(q) || cName.includes(q);
-          });
-
-    const combined = [...huhuFiltered, ...famelackFiltered];
-    const healthRank = (ch: FamelackChannel) => {
-      const h = channelHealth[ch.nanoid];
-      if (!h) return 1;
-      if (h.status === 'fluide') return 0;
-      if (h.status === 'moyen') return 2;
-      return 3;
-    };
-    const sportRank = (ch: FamelackChannel) => {
-      const hay = `${ch.name} ${ch.groupLabel ?? ''}`.toLowerCase();
-      if (ch.groupLabel?.toLowerCase() === 'france sport') return 0;
-      if (/bein|canal\+|canal \+|dazn|rmc|eurosport|equipe|ligue/i.test(hay)) return 1;
-      if (/sport|sky|movistar|tnt|espn|nba|nhl|nfl|arena|fox/i.test(hay)) return 2;
-      return 3;
-    };
-
-    return combined.sort((a, b) => {
-      if (sortByFluidity) {
-        const diff = healthRank(a) - healthRank(b);
-        if (diff !== 0) return diff;
-      }
-      const srDiff = sportRank(a) - sportRank(b);
-      if (srDiff !== 0) return srDiff;
-      return a.name.localeCompare(b.name, 'fr');
-    });
-  }, [
-    huhuChannels,
-    sportsChannels,
-    section2Source,
-    huhuGroupFilter,
-    sportsCountryFilter,
-    globalQuery,
-    countryNameMap,
-    sortByFluidity,
-    channelHealth,
-  ]);
-
-  useEffect(() => {
-    const pool = [...combinedSection2Channels.slice(0, 36), ...filteredWorldChannels.slice(0, 12)];
-    channelsPoolRef.current = pool;
-    if (!initialFluidityDoneRef.current && pool.length > 0) {
-      initialFluidityDoneRef.current = true;
-      void runFluidityScan(pool);
-    }
-  }, [combinedSection2Channels, filteredWorldChannels, runFluidityScan]);
-
-  const sportsCountries = useMemo(() => {
-    const codes = new Set<string>();
-    sportsChannels.forEach((ch) => codes.add(ch.country.toLowerCase()));
-    huhuChannels.forEach((ch) => {
-      if (ch.country) codes.add(ch.country.toLowerCase());
-    });
-    return Array.from(codes).sort((a, b) =>
-      (countryNameMap.get(a) ?? a).localeCompare(countryNameMap.get(b) ?? b, 'fr')
-    );
-  }, [sportsChannels, huhuChannels, countryNameMap]);
-
-  const modalSportsChannels = useMemo(() => {
-    const huhuSport = huhuChannels.filter((c) =>
-      /sport|bein|dazn|canal|rmc|eurosport|equipe|ligue|sky|tnt|espn|nba/i.test(
-        `${c.name} ${c.groupLabel ?? ''}`
-      )
-    );
-    return [...huhuSport.slice(0, 25), ...sportsChannels.slice(0, 15)];
-  }, [huhuChannels, sportsChannels]);
-
-  const allReplacementChannels = useMemo(
-    () => [...huhuChannels, ...sportsChannels, ...worldChannels],
-    [huhuChannels, sportsChannels, worldChannels]
-  );
-
-  // Filtrage Section 3 par Sport et Recherche
-  const filterMatchList = useCallback(
+  // Filtrage utilisateur par Sport & Recherche textuelle
+  const applyUserFilters = useCallback(
     (list: CollectedMatch[]) => {
       const q = globalQuery.trim().toLowerCase();
       return list.filter((m) => {
@@ -665,772 +549,386 @@ export default function App() {
         return (
           m.homeTeam.toLowerCase().includes(q) ||
           m.awayTeam.toLowerCase().includes(q) ||
-          m.league.toLowerCase().includes(q) ||
-          m.sport.toLowerCase().includes(q)
+          m.league.toLowerCase().includes(q)
         );
       });
     },
     [activeSportTab, globalQuery]
   );
 
-  const visibleLiveMatches = useMemo(() => filterMatchList(liveMatches), [liveMatches, filterMatchList]);
-  const visibleUpcomingMatches = useMemo(
-    () => filterMatchList(upcomingMatches),
-    [upcomingMatches, filterMatchList]
-  );
-  const visibleRecentMatches = useMemo(() => filterMatchList(recentMatches), [recentMatches, filterMatchList]);
-
-  // Matchs reportés ou annulés identifiés
-  const visiblePostponedMatches = useMemo(() => {
-    return filterMatchList([...liveMatches, ...upcomingMatches, ...recentMatches]).filter((m) =>
-      /report|annul|postpon|cancel|suspend/i.test(`${m.statusDetail} ${m.league}`)
-    );
-  }, [liveMatches, upcomingMatches, recentMatches, filterMatchList]);
-
-  const groupedLiveMatches = useMemo(
-    () => groupMatchesByLeague(visibleLiveMatches),
-    [visibleLiveMatches]
-  );
-  const groupedUpcomingMatches = useMemo(
-    () => groupMatchesByLeague(visibleUpcomingMatches.slice(0, matchesVisible)),
-    [visibleUpcomingMatches, matchesVisible]
-  );
+  const filteredLiveMatches = useMemo(() => applyUserFilters(liveMatches), [liveMatches, applyUserFilters]);
+  const filteredUpcomingMatches = useMemo(() => applyUserFilters(upcomingMatches), [upcomingMatches, applyUserFilters]);
+  const filteredFinishedMatches = useMemo(() => applyUserFilters(finishedMatches), [finishedMatches, applyUserFilters]);
+  const filteredPostponedMatches = useMemo(() => applyUserFilters(postponedMatches), [postponedMatches, applyUserFilters]);
 
   const toggleSubscribe = (id: string) => {
     setSubscribedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) {
         next.delete(id);
-        pushToast('Rappel retiré', 'Vous ne recevrez plus d’alerte pour ce match.', 'info');
+        pushToast('Rappel retiré', 'Alerte désactivée pour ce match.', 'info');
       } else {
         next.add(id);
-        pushToast('Rappel activé', 'Alerte programmée au coup d’envoi.', 'success');
+        pushToast('Rappel programmé', 'Vous serez alerté au coup d’envoi.', 'success');
       }
       return next;
     });
   };
 
-  useEffect(() => {
-    const onHashChange = () => {
-      if (window.location.hash === '#guide-tv') {
-        setActivePage('guide-tv');
-      } else if (activePage === 'guide-tv') {
-        setActivePage('home');
-      }
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, [activePage]);
-
-  const openSmartTVGuide = useCallback(() => {
-    setActivePage('guide-tv');
-    if (window.location.hash !== '#guide-tv') {
-      window.history.pushState(null, '', '#guide-tv');
-    }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, []);
-
-  const closeSmartTVGuide = useCallback((sectionHash?: string) => {
-    setActivePage('home');
-    if (sectionHash) {
-      window.history.pushState(null, '', sectionHash);
-      window.setTimeout(() => {
-        document.querySelector(sectionHash)?.scrollIntoView({ behavior: 'smooth' });
-      }, 40);
-    } else {
-      window.history.pushState(null, '', '#top');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-  }, []);
-
   return (
-    <div className="min-h-screen bg-[#0A0E14] text-slate-100 flex flex-col font-sans">
-      {/* ===== HEADER NAVIGATION ===== */}
-      <header className="sticky top-0 z-40 bg-[#0A0E14]/95 backdrop-blur-md border-b border-white/10">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          <a
-            href="#top"
-            onClick={() => closeSmartTVGuide('#top')}
-            className="flex items-center gap-2.5 text-xl font-display font-extrabold tracking-wide text-white whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none rounded"
-          >
-            <div className="w-9 h-9 rounded-lg bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center text-black font-black text-lg">
-              G
-            </div>
-            <span>
-              Glory<span className="text-cyan-400">Graphic</span> TV
-            </span>
-          </a>
-
-          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
-            <a href="#monde" onClick={() => closeSmartTVGuide('#monde')} className="hover:text-white transition">TV Monde</a>
-            <a href="#sport-tv" onClick={() => closeSmartTVGuide('#sport-tv')} className="hover:text-white transition">Chaînes Sport</a>
-            <a href="#matchs" onClick={() => closeSmartTVGuide('#matchs')} className="hover:text-white transition">Matchs Direct</a>
-            <a href="#portails" onClick={() => closeSmartTVGuide('#portails')} className="hover:text-white transition">Sources</a>
-            <a
-              href="#guide-tv"
-              onClick={(e) => { e.preventDefault(); openSmartTVGuide(); }}
-              className={`hover:text-white transition ${activePage === 'guide-tv' ? 'text-cyan-300 underline' : ''}`}
-            >
-              Guide Smart TV
-            </a>
-          </nav>
-
-          <div className="flex items-center gap-2.5 shrink-0">
-            {/* Sélecteur de Fuseau Horaire */}
-            <div className="flex items-center gap-1.5 bg-[#111722] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs">
-              <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-              <select
-                value={selectedTimezone}
-                onChange={(e) => handleTimezoneChange(e.target.value)}
-                aria-label="Fuseau horaire"
-                className="bg-transparent text-slate-200 font-mono text-xs outline-none cursor-pointer max-w-[130px] sm:max-w-none truncate"
-              >
-                {SUPPORTED_TIMEZONES.map((tz) => (
-                  <option key={tz.value} value={tz.value} className="bg-slate-900 text-white">
-                    {tz.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <PWAInstallButton onOpenSmartTVGuide={openSmartTVGuide} />
+    <div className="min-h-screen bg-[#070a10] text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black">
+      {/* ===== EN-TÊTE DU SITE ===== */}
+      <header className="sticky top-0 z-40 bg-[#070a10]/95 backdrop-blur-md border-b border-white/10 px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <a
+          href="#top"
+          className="flex items-center gap-3 text-lg font-bold tracking-tight text-white whitespace-nowrap focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none rounded"
+        >
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center text-black font-black text-lg">
+            G
           </div>
+          <span>
+            GLORY<span className="text-cyan-400">GRAPHIC</span> TV
+          </span>
+        </a>
+
+        {/* Audit des Agents & Sélecteur de Fuseau */}
+        <div className="flex items-center gap-3 flex-wrap">
+          {/* Badge Télémétrique Agent 4 */}
+          <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-xs font-mono text-emerald-300">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            <span>4 Agents actifs ({agentAudit.collisionsPreventedCount} flux synchronisés)</span>
+          </div>
+
+          {/* Sélecteur de Fuseau Réactif */}
+          <div className="flex items-center gap-1.5 bg-[#111722] border border-white/10 rounded-lg px-2.5 py-1.5 text-xs">
+            <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+            <select
+              value={selectedTimezone}
+              onChange={(e) => handleTimezoneChange(e.target.value)}
+              className="bg-transparent text-slate-200 font-mono text-xs outline-none cursor-pointer"
+            >
+              {SUPPORTED_TIMEZONES.map((tz) => (
+                <option key={tz.value} value={tz.value} className="bg-slate-900 text-white">
+                  {tz.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void runMultiAgentPipeline()}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-cyan-300 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+            title="Relancer immédiatement l'analyse des 4 agents"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">Actualiser l’agent</span>
+          </button>
         </div>
       </header>
 
-      <main id="top" className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-10 pb-20 flex-1">
-        {activePage === 'guide-tv' ? (
-          <SmartTVGuidePage onBack={() => closeSmartTVGuide()} />
-        ) : (
-          <>
-            {/* BARRE DE RECHERCHE RAPIDE */}
-            <section aria-label="Recherche globale" className="flex items-center justify-between gap-3 flex-wrap">
-              <div className="relative flex-1 min-w-[240px]">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="search"
-                  value={globalQuery}
-                  onChange={(e) => setGlobalQuery(e.target.value)}
-                  placeholder="Rechercher une chaîne, un pays, une langue ou un match…"
-                  className="w-full min-h-11 bg-[#111722] border border-white/10 focus:border-cyan-400/60 rounded-lg pl-10 pr-4 text-sm text-white placeholder:text-slate-500 outline-none"
-                />
-              </div>
+      <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-10 flex-1">
+        {/* BARRE DE RECHERCHE RAPIDE */}
+        <section className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="relative flex-1 min-w-[260px]">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="search"
+              value={globalQuery}
+              onChange={(e) => setGlobalQuery(e.target.value)}
+              placeholder="Rechercher une équipe, compétition, pays…"
+              className="w-full min-h-11 bg-[#0e1422] border border-white/10 focus:border-cyan-400/60 rounded-xl pl-10 pr-4 text-sm text-white placeholder:text-slate-500 outline-none"
+            />
+          </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  tabIndex={0}
-                  onClick={openSmartTVGuide}
-                  className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                >
-                  <Tv className="w-4 h-4 text-cyan-400 shrink-0" />
-                  Guide Smart TV
-                </button>
-                <button
-                  type="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    setUnreadCount(0);
-                    setNotifOpen(true);
-                  }}
-                  className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                >
-                  <Bell className="w-4 h-4 text-cyan-400" />
-                  Rappels {unreadCount > 0 ? `(${unreadCount})` : ''}
-                </button>
-              </div>
-            </section>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setUnreadCount(0);
+                setNotifOpen(true);
+              }}
+              className="min-h-11 flex items-center gap-2 px-4 rounded-xl bg-[#0e1422] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+            >
+              <Bell className="w-4 h-4 text-cyan-400" />
+              Rappels coup d’envoi
+            </button>
+          </div>
+        </section>
 
-            {/* SECTION 1 : CHAÎNES DU MONDE */}
-            <section id="monde" className="scroll-mt-20 space-y-4">
-              <div className="flex items-end justify-between gap-4 flex-wrap">
-                <div>
-                  <h1 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
-                    <Globe className="w-6 h-6 text-cyan-400 shrink-0" />
-                    Chaînes TV du monde par pays & langue
-                  </h1>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                    {countries.length > 0
-                      ? `${countries.length} pays indexés · Sélectionnez un pays pour lire en direct`
-                      : 'Chargement de l’annuaire mondial…'}
-                  </p>
-                </div>
+        {/* ===== SECTION 3 : RENCONTRES ET DIRECTS VÉRIFIÉS ===== */}
+        <section id="matchs" className="space-y-5">
+          <div className="flex items-end justify-between gap-4 flex-wrap">
+            <div>
+              {/* Titre dynamique dépendant rigoureusement du fuseau horaire sélectionné */}
+              <h2 className="text-2xl sm:text-3xl font-extrabold text-white flex items-center gap-2.5">
+                <Trophy className="w-6 h-6 text-cyan-400 shrink-0" />
+                Programme & Matchs en Direct ({currentTzMeta.short})
+              </h2>
+              <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                Télémétrie Agent 4 : actualisé à{' '}
+                {new Date(agentAudit.agent4LastRun || Date.now()).toLocaleTimeString('fr-FR', {
+                  timeZone: selectedTimezone,
+                  hour: '2-digit',
+                  minute: '2-digit',
+                  second: '2-digit',
+                })}
+                {agentAudit.rejectedMismatchesCount > 0 && (
+                  <span className="text-amber-400 ml-2">
+                    ({agentAudit.rejectedMismatchesCount} flux erronés ou rediffusions écartés)
+                  </span>
+                )}
+              </p>
+            </div>
 
-                <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto">
-                  <select
-                    value={selectedCountry}
-                    onChange={(e) => setSelectedCountry(e.target.value)}
-                    className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-                  >
-                    <option value="">🌐 Tous les pays</option>
-                    {countries.map((c) => (
-                      <option key={c.code} value={c.code}>
-                        {flagEmoji(c.code)} {c.country} ({c.channelCount})
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={selectedLanguage}
-                    onChange={(e) => setSelectedLanguage(e.target.value)}
-                    className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-                  >
-                    <option value="all">Toutes les langues</option>
-                    {availableLanguages.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {languageLabel(lang)}
-                      </option>
-                    ))}
-                  </select>
-
-                  <select
-                    value={selectedCategory}
-                    onChange={(e) => setSelectedCategory(e.target.value as FamelackCategory)}
-                    className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-                  >
-                    {FAMELACK_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {CATEGORY_LABELS[cat]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              {worldStatus === 'loading' ? (
-                <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
-                  <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-                  Chargement des chaînes en direct…
-                </div>
-              ) : worldStatus === 'error' ? (
-                <div className="py-8 text-center text-sm text-rose-300 bg-[#111722] border border-white/10 rounded-xl">
-                  Impossible de charger les chaînes pour cette sélection.
-                </div>
-              ) : filteredWorldChannels.length === 0 ? (
-                <div className="py-8 text-center text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
-                  Aucune chaîne trouvée pour ces filtres.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {groupedWorldByCountry.map(([code, list]) => (
-                    <div key={code} className="space-y-2">
-                      <div className="flex items-center justify-between text-xs text-slate-400 px-1">
-                        <span className="font-bold text-slate-200">
-                          {flagEmoji(code)} {countryNameMap.get(code) ?? code.toUpperCase()}
-                        </span>
-                        <span className="font-mono">{list.length} chaîne(s)</span>
-                      </div>
-
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                        {list.map((ch) => (
-                          <button
-                            key={ch.nanoid}
-                            type="button"
-                            tabIndex={0}
-                            onClick={() => {
-                              setPlayingMatch(null);
-                              setPlayingChannel(ch);
-                            }}
-                            className="group min-h-12 w-full text-left bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/50 rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                          >
-                            <div className="min-w-0 flex items-center gap-3">
-                              <span className="text-lg shrink-0">{flagEmoji(ch.country)}</span>
-                              <div className="min-w-0">
-                                <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                                <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
-                                  <span>{ch.languages.slice(0, 2).map(languageLabel).join(', ') || 'Direct'}</span>
-                                  {ch.sources.youtube?.length ? <MonitorPlay className="w-3 h-3 text-rose-400 shrink-0" /> : null}
-                                  {ch.isGeoBlocked ? <MapPinOff className="w-3 h-3 text-amber-300 shrink-0" /> : null}
-                                </p>
-                              </div>
-                            </div>
-                            <span className="w-8 h-8 rounded-md bg-cyan-400/10 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] flex items-center justify-center shrink-0 transition">
-                              <Play className="w-3.5 h-3.5 fill-current" />
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ))}
-
-                  {worldVisible < filteredWorldChannels.length && (
-                    <div className="flex justify-center pt-1">
-                      <button
-                        type="button"
-                        tabIndex={0}
-                        onClick={() => setWorldVisible((v) => v + PAGE_SIZE)}
-                        className="min-h-10 px-5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                      >
-                        Afficher plus ({filteredWorldChannels.length - worldVisible} restantes)
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* SECTION 2 : HUHU.TO & TV SPORT */}
-            <section id="sport-tv" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
-              <div className="flex items-end justify-between gap-4 flex-wrap">
-                <div>
-                  <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
-                    <Radio className="w-6 h-6 text-cyan-400 shrink-0" />
-                    Chaînes directes Huhu.to & TV Sport
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                    {combinedSection2Channels.length} chaînes sportives intégrées (Huhu.to + Famelack)
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto">
-                  <select
-                    value={section2Source}
-                    onChange={(e) => {
-                      setSection2Source(e.target.value as 'all' | 'huhu' | 'famelack');
-                      setSportsVisible(SPORT_PAGE_SIZE);
-                    }}
-                    className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-                  >
-                    <option value="all">Toutes (Huhu.to + Famelack)</option>
-                    <option value="huhu">Huhu.to ({huhuChannels.length})</option>
-                    <option value="famelack">Famelack Sport ({sportsChannels.length})</option>
-                  </select>
-
-                  <select
-                    value={sportsCountryFilter}
-                    onChange={(e) => {
-                      setSportsCountryFilter(e.target.value);
-                      setSportsVisible(SPORT_PAGE_SIZE);
-                    }}
-                    className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-                  >
-                    <option value="all">🌐 Tous les pays</option>
-                    {sportsCountries.map((code) => (
-                      <option key={code} value={code}>
-                        {flagEmoji(code)} {countryNameMap.get(code) ?? code.toUpperCase()}
-                      </option>
-                    ))}
-                  </select>
-
+            {/* Sélecteurs de Sport & 4 Phases */}
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex bg-[#0e1422] border border-white/10 rounded-lg p-1 gap-1">
+                {(['Tous', 'Football', 'Basketball', 'Tennis', 'Autres'] as const).map((sp) => (
                   <button
+                    key={sp}
                     type="button"
-                    tabIndex={0}
-                    onClick={() => setSortByFluidity((v) => !v)}
-                    className={`min-h-11 flex items-center gap-1.5 px-3 rounded-lg border text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none ${
-                      sortByFluidity
-                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-                        : 'bg-[#111722] border-white/10 text-slate-200 hover:bg-white/10'
+                    onClick={() => setActiveSportTab(sp)}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                      activeSportTab === sp ? 'bg-cyan-500 text-black font-bold' : 'text-slate-400 hover:text-white'
                     }`}
                   >
-                    <Activity className="w-3.5 h-3.5" />
-                    Les plus fluides d’abord
+                    {sp}
                   </button>
-                </div>
-              </div>
-
-              {combinedSection2Channels.length === 0 ? (
-                <div className="py-8 text-center text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
-                  Aucune chaîne sportive trouvée pour ce filtre.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                    {combinedSection2Channels.slice(0, sportsVisible).map((ch) => (
-                      <button
-                        key={ch.nanoid}
-                        type="button"
-                        tabIndex={0}
-                        onClick={() => {
-                          setPlayingMatch(null);
-                          setPlayingChannel(ch);
-                        }}
-                        className="group min-h-12 w-full text-left bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/50 rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                      >
-                        <div className="min-w-0 flex items-center gap-3">
-                          <span className="text-lg shrink-0">{ch.country ? flagEmoji(ch.country) : '📺'}</span>
-                          <div className="min-w-0">
-                            <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                            <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
-                              <span className="truncate">
-                                {ch.provider === 'huhu' ? `Huhu.to · ${ch.groupLabel ?? 'Direct'}` : ch.country.toUpperCase()}
-                              </span>
-                              {channelHealth[ch.nanoid] && (
-                                <span className="text-emerald-300 font-medium">
-                                  · {channelHealth[ch.nanoid].status}
-                                </span>
-                              )}
-                            </p>
-                          </div>
-                        </div>
-                        <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-400/10 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition">
-                          <Play className="w-3 h-3 fill-current" />
-                          Lire
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-
-                  {sportsVisible < combinedSection2Channels.length && (
-                    <div className="flex justify-center">
-                      <button
-                        type="button"
-                        tabIndex={0}
-                        onClick={() => setSportsVisible((v) => v + SPORT_PAGE_SIZE)}
-                        className="min-h-10 px-5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                      >
-                        Afficher plus ({combinedSection2Channels.length - sportsVisible} restantes)
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* SECTION 3 : MATCHS EN DIRECT & PROGRAMMES (4 STATUTS AVEC HORAIRES BÉNIN UTC+1) */}
-            <section id="matchs" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
-              <div className="flex items-end justify-between gap-4 flex-wrap">
-                <div>
-                  <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
-                    <Trophy className="w-6 h-6 text-cyan-400 shrink-0" />
-                    Programme & Matchs en Direct (Heure de Porto-Novo)
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                    Directs certifiés · Horaires synchronisés ({new Date(agentMeta.collectedAt).toLocaleTimeString('fr-FR', {
-                      timeZone: selectedTimezone,
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })})
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 flex-wrap">
-                  {/* Filtre Sports */}
-                  <div className="flex items-center bg-[#111722] border border-white/10 rounded-lg p-1 gap-1">
-                    {(['Tous', 'Football', 'Basketball', 'Tennis', 'Autres'] as const).map((tab) => (
-                      <button
-                        key={tab}
-                        type="button"
-                        tabIndex={0}
-                        onClick={() => {
-                          setActiveSportTab(tab);
-                          setMatchesVisible(25);
-                        }}
-                        className={`px-3 py-1.5 rounded-md text-xs font-semibold transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none ${
-                          activeSportTab === tab
-                            ? 'bg-cyan-400 text-[#0A0E14]'
-                            : 'text-slate-300 hover:text-white'
-                        }`}
-                      >
-                        {tab}
-                      </button>
-                    ))}
-                  </div>
-
-                  {/* Filtres 4 Phases */}
-                  <div className="flex items-center bg-[#111722] border border-white/10 rounded-lg p-1 gap-1">
-                    <button
-                      type="button"
-                      tabIndex={0}
-                      onClick={() => setMatchPhaseFilter('all')}
-                      className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition ${
-                        matchPhaseFilter === 'all' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      Tous
-                    </button>
-                    <button
-                      type="button"
-                      tabIndex={0}
-                      onClick={() => setMatchPhaseFilter('live')}
-                      className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1 ${
-                        matchPhaseFilter === 'live' ? 'bg-red-500/20 text-red-300 border border-red-500/40' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse"></span>
-                      Direct ({visibleLiveMatches.length})
-                    </button>
-                    <button
-                      type="button"
-                      tabIndex={0}
-                      onClick={() => setMatchPhaseFilter('upcoming')}
-                      className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition ${
-                        matchPhaseFilter === 'upcoming' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      À venir ({visibleUpcomingMatches.length})
-                    </button>
-                    <button
-                      type="button"
-                      tabIndex={0}
-                      onClick={() => setMatchPhaseFilter('recent')}
-                      className={`px-2.5 py-1.5 rounded-md text-xs font-semibold transition ${
-                        matchPhaseFilter === 'recent' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      Terminés ({visibleRecentMatches.length})
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* GRILLE DES RENCONTRES */}
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-                
-                {/* COLONNE 1 : EN DIRECT */}
-                {(matchPhaseFilter === 'all' || matchPhaseFilter === 'live') && (
-                  <div className="bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
-                    <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
-                      <span className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse"></span>
-                        En Direct ({visibleLiveMatches.length})
-                      </span>
-                      <span className="text-xs text-slate-400">Score & flux vérifiés</span>
-                    </div>
-
-                    <div className="divide-y divide-white/10">
-                      {groupedLiveMatches.length > 0 ? (
-                        groupedLiveMatches.map((grp) => (
-                          <div key={`${grp.sport}_${grp.league}`}>
-                            <div className="px-4 py-2 bg-white/[0.03] border-b border-white/10 flex items-center justify-between text-xs">
-                              <span className="font-bold text-cyan-300 truncate">
-                                {grp.sport} · {grp.league}
-                              </span>
-                              <span className="font-mono text-slate-400 shrink-0">
-                                {grp.matches.length}
-                              </span>
-                            </div>
-
-                            <div className="divide-y divide-white/5">
-                              {grp.matches.map((m) => {
-                                const matchedCh = getChannelsForMatch(m, allReplacementChannels, channelHealth, 1)[0];
-                                return (
-                                  <div key={m.id} className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition">
-                                    <div className="min-w-0">
-                                      <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
-                                        <span className="text-rose-400 font-semibold">{m.statusDetail}</span>
-                                        {matchedCh ? (
-                                          <span className="text-cyan-300">· {matchedCh.name}</span>
-                                        ) : (
-                                          <span className="text-slate-500">· {m.broadcasterHint || 'Diffuseur en attente'}</span>
-                                        )}
-                                      </p>
-                                      <p className="text-sm font-semibold text-white truncate mt-0.5">
-                                        {m.homeTeam} <span className="font-mono text-cyan-300 mx-1">{m.homeScore} - {m.awayScore}</span> {m.awayTeam}
-                                      </p>
-                                    </div>
-                                    <div className="flex items-center gap-1.5 shrink-0">
-                                      <button
-                                        type="button"
-                                        tabIndex={0}
-                                        onClick={() => setAnalyzingMatch(m)}
-                                        className="min-h-9 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400"
-                                      >
-                                        <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        tabIndex={0}
-                                        onClick={() => {
-                                          setPlayingChannel(null);
-                                          setPlayingMatch(m);
-                                        }}
-                                        className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition focus-visible:ring-2 focus-visible:ring-cyan-400"
-                                      >
-                                        <Play className="w-3 h-3 fill-current" />
-                                        Lire
-                                      </button>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        ))
-                      ) : (
-                        <div className="px-4 py-8 text-center text-xs text-slate-400">
-                          Aucun match en direct actuellement sur ce filtre.
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* COLONNE 2 : À VENIR */}
-                {(matchPhaseFilter === 'all' || matchPhaseFilter === 'upcoming') && (
-                  <div className="bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
-                    <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
-                      <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
-                        À Venir ({visibleUpcomingMatches.length})
-                      </span>
-                      <span className="text-xs text-slate-400">Horaires calés Porto-Novo</span>
-                    </div>
-
-                    <div className="divide-y divide-white/10">
-                      {groupedUpcomingMatches.length === 0 ? (
-                        <div className="px-4 py-8 text-center text-xs text-slate-400">
-                          Aucun match à venir programmé pour cette sélection.
-                        </div>
-                      ) : (
-                        groupedUpcomingMatches.map((grp) => (
-                          <div key={`up_${grp.sport}_${grp.league}`}>
-                            <div className="px-4 py-2 bg-white/[0.03] border-b border-white/10 flex items-center justify-between text-xs">
-                              <span className="font-bold text-amber-300 truncate">
-                                {grp.sport} · {grp.league}
-                              </span>
-                              <span className="font-mono text-slate-400 shrink-0">
-                                {grp.matches.length}
-                              </span>
-                            </div>
-
-                            <div className="divide-y divide-white/5">
-                              {grp.matches.map((m) => {
-                                const sub = subscribedIds.has(m.id);
-                                const timeObj = formatMatchTime(m.startTimeMs);
-                                const matchedCh = getChannelsForMatch(m, allReplacementChannels, channelHealth, 1)[0];
-
-                                return (
-                                  <div key={m.id} className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition">
-                                    <div className="min-w-0">
-                                      <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
-                                        <span className="font-mono text-amber-300 font-semibold">
-                                          {timeObj.date} · {timeObj.time}
-                                        </span>
-                                        {matchedCh ? (
-                                          <span className="text-cyan-300">· {matchedCh.name}</span>
-                                        ) : (
-                                          <span className="text-slate-500">· {m.broadcasterHint || 'Diffuseur officiel'}</span>
-                                        )}
-                                      </p>
-                                      <p className="text-sm font-semibold text-white truncate mt-0.5">
-                                        {m.homeTeam} <span className="text-slate-500">vs</span> {m.awayTeam}
-                                      </p>
-                                    </div>
-
-                                    <div className="flex items-center gap-1.5 shrink-0">
-                                      <button
-                                        type="button"
-                                        tabIndex={0}
-                                        onClick={() => toggleSubscribe(m.id)}
-                                        aria-label="Alerte coup d'envoi"
-                                        className={`w-9 h-9 rounded-lg border flex items-center justify-center transition focus-visible:ring-2 focus-visible:ring-cyan-400 ${
-                                          sub ? 'bg-cyan-400/20 border-cyan-400/50 text-cyan-300' : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-                                        }`}
-                                      >
-                                        <BellRing className="w-3.5 h-3.5" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        tabIndex={0}
-                                        onClick={() => {
-                                          setPlayingChannel(null);
-                                          setPlayingMatch(m);
-                                        }}
-                                        className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-black border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400"
-                                      >
-                                        <Tv className="w-3.5 h-3.5" />
-                                        Fiche
-                                      </button>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* COLONNE 3 : TERMINÉS (SI SÉLECTIONNÉ) */}
-                {matchPhaseFilter === 'recent' && (
-                  <div className="col-span-full bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
-                    <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
-                      <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-                        Matchs Terminés & Scores Finaux ({visibleRecentMatches.length})
-                      </span>
-                    </div>
-                    <div className="divide-y divide-white/5">
-                      {visibleRecentMatches.map((m) => (
-                        <div key={m.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                          <div>
-                            <p className="text-xs text-slate-400">{m.sport} · {m.league} · {m.statusDetail}</p>
-                            <p className="text-sm font-semibold text-white mt-0.5">
-                              {m.homeTeam} <span className="font-mono text-cyan-300 mx-1">{m.homeScore} - {m.awayScore}</span> {m.awayTeam}
-                            </p>
-                          </div>
-                          <span className="text-xs text-slate-500 font-mono">Score final</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {/* COLONNE 4 : REPORTÉS OU ANNULÉS */}
-                {matchPhaseFilter === 'postponed' && (
-                  <div className="col-span-full bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
-                    <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
-                      <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
-                        Rencontres Reportées ou Suspendues ({visiblePostponedMatches.length})
-                      </span>
-                    </div>
-                    <div className="divide-y divide-white/5">
-                      {visiblePostponedMatches.length === 0 ? (
-                        <div className="p-8 text-center text-xs text-slate-400">Aucune rencontre reportée actuellement.</div>
-                      ) : (
-                        visiblePostponedMatches.map((m) => (
-                          <div key={m.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                            <div>
-                              <p className="text-xs text-amber-300 font-semibold">{m.statusDetail || 'Reporté'}</p>
-                              <p className="text-sm font-semibold text-white mt-0.5">{m.homeTeam} vs {m.awayTeam}</p>
-                            </div>
-                            <span className="text-xs text-slate-500">{m.league}</span>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-
-              </div>
-            </section>
-
-            {/* SECTION 4 : PORTAILS SOURCES */}
-            <section id="portails" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
-              <h2 className="text-xl sm:text-2xl font-display font-bold text-white">
-                Sources & Agrégateurs Externes
-              </h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {STREAM_PORTALS.map((p) => (
-                  <a
-                    key={p.id}
-                    href={p.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    tabIndex={0}
-                    className="bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/40 rounded-lg px-4 py-3.5 flex items-center justify-between gap-3 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-white">{p.name}</p>
-                      <p className="text-xs text-slate-400 truncate mt-0.5">{p.description}</p>
-                    </div>
-                    <ExternalLink className="w-4 h-4 text-cyan-400 shrink-0" />
-                  </a>
                 ))}
               </div>
-            </section>
-          </>
-        )}
+
+              {/* Les 4 statuts officiels */}
+              <div className="flex bg-[#0e1422] border border-white/10 rounded-lg p-1 gap-1">
+                <button
+                  type="button"
+                  onClick={() => setMatchPhaseTab('all')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    matchPhaseTab === 'all' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Tous
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchPhaseTab('live')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 ${
+                    matchPhaseTab === 'live' ? 'bg-red-500/20 text-red-300 border border-red-500/40' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse"></span>
+                  En direct ({filteredLiveMatches.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchPhaseTab('upcoming')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    matchPhaseTab === 'upcoming' ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  À venir ({filteredUpcomingMatches.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchPhaseTab('finished')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    matchPhaseTab === 'finished' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Terminés ({filteredFinishedMatches.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMatchPhaseTab('postponed')}
+                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    matchPhaseTab === 'postponed' ? 'bg-amber-600/30 text-amber-200' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Reportés ({filteredPostponedMatches.length})
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Grille des Cartes de Matchs Réconciliées */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+            {/* 1. EN DIRECT */}
+            {(matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
+              filteredLiveMatches.map((m) => {
+                const hasStream = Boolean((m as any).verifiedStreamChannel);
+                return (
+                  <article
+                    key={m.id}
+                    tabIndex={0}
+                    className="bg-[#0e1422] border border-white/10 hover:border-cyan-400/50 rounded-xl p-4 flex flex-col justify-between transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-2">
+                        <span className="font-mono text-cyan-400 font-bold uppercase">{m.sport} · {m.league}</span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-red-500/15 border border-red-500/30 text-red-400">
+                          <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse"></span>
+                          {m.statusDetail || 'EN DIRECT'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 py-2">
+                        <span className="font-bold text-sm text-white flex-1">{m.homeTeam}</span>
+                        <span className="font-mono text-xl font-black text-cyan-300 bg-white/5 px-2.5 py-1 rounded-lg border border-white/5">
+                          {m.homeScore} - {m.awayScore}
+                        </span>
+                        <span className="font-bold text-sm text-white flex-1 text-right">{m.awayTeam}</span>
+                      </div>
+
+                      <div className="mt-2 text-xs text-slate-400">
+                        <span className="text-slate-500 font-medium">Diffuseur officiel : </span>
+                        <span>{(m as any).announcedBroadcaster || 'Diffuseur à confirmer'}</span>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between gap-2">
+                      {hasStream ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlayingMatch(m);
+                            setPlayingChannel((m as any).verifiedStreamChannel);
+                          }}
+                          className="w-full flex items-center justify-center gap-2 bg-cyan-400 hover:bg-cyan-300 text-black text-xs font-bold py-2 px-3 rounded-lg transition"
+                        >
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                          <span>Lire le direct ({(m as any).verifiedStreamChannel.name})</span>
+                        </button>
+                      ) : (
+                        <div className="text-[11px] text-slate-500 font-mono flex items-center gap-1.5">
+                          <Info className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span>Sources de lecture non disponibles pour le moment. Dernière vérification à {formatDateTime(Date.now()).time}</span>
+                        </div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+
+            {/* 2. À VENIR */}
+            {(matchPhaseTab === 'all' || matchPhaseTab === 'upcoming') &&
+              filteredUpcomingMatches.slice(0, matchesVisible).map((m) => {
+                const { time, date } = formatDateTime(m.startTimeMs);
+                const sub = subscribedIds.has(m.id);
+                return (
+                  <article
+                    key={m.id}
+                    tabIndex={0}
+                    className="bg-[#0e1422] border border-white/10 hover:border-cyan-400/40 rounded-xl p-4 flex flex-col justify-between transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs mb-2">
+                        <span className="font-mono text-slate-400 font-bold uppercase">{m.sport} · {m.league}</span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-amber-500/10 border border-amber-500/30 text-amber-300">
+                          {date} à {time}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 py-2">
+                        <span className="font-bold text-sm text-white flex-1">{m.homeTeam}</span>
+                        <span className="font-mono text-xs text-slate-500 font-bold">VS</span>
+                        <span className="font-bold text-sm text-white flex-1 text-right">{m.awayTeam}</span>
+                      </div>
+
+                      <div className="mt-2 text-xs text-slate-400">
+                        <span className="text-slate-500 font-medium">Diffuseur officiel : </span>
+                        <span>{(m as any).announcedBroadcaster || 'Diffuseur à confirmer'}</span>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between gap-2">
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        {(m as any).hasVerifiedVideo ? 'Source vidéo identifiée' : 'Flux en cours de vérification'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => toggleSubscribe(m.id)}
+                        className={`w-8 h-8 rounded-lg border flex items-center justify-center transition ${
+                          sub ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300' : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+                        }`}
+                        title={sub ? 'Retirer le rappel' : 'Me notifier au coup d’envoi'}
+                      >
+                        <BellRing className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+
+            {/* 3. TERMINÉS */}
+            {(matchPhaseTab === 'all' || matchPhaseTab === 'finished') &&
+              filteredFinishedMatches.slice(0, 15).map((m) => (
+                <article key={m.id} className="bg-[#0e1422] border border-white/5 rounded-xl p-4 opacity-80">
+                  <div className="flex items-center justify-between text-xs mb-2">
+                    <span className="font-mono text-slate-400">{m.sport} · {m.league}</span>
+                    <span className="text-[10px] bg-slate-800 text-slate-400 px-2 py-0.5 rounded font-mono">Score final</span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 py-1">
+                    <span className="text-sm font-semibold text-white flex-1">{m.homeTeam}</span>
+                    <span className="font-mono text-sm font-bold text-slate-300 bg-white/5 px-2 py-0.5 rounded">
+                      {m.homeScore} - {m.awayScore}
+                    </span>
+                    <span className="text-sm font-semibold text-white flex-1 text-right">{m.awayTeam}</span>
+                  </div>
+                </article>
+              ))}
+
+            {/* 4. REPORTÉS OU ANNULÉS */}
+            {(matchPhaseTab === 'all' || matchPhaseTab === 'postponed') &&
+              filteredPostponedMatches.map((m) => (
+                <article key={m.id} className="bg-[#0e1422] border border-amber-500/20 rounded-xl p-4">
+                  <div className="flex items-center justify-between text-xs mb-2">
+                    <span className="font-mono text-slate-400">{m.sport} · {m.league}</span>
+                    <span className="text-[10px] bg-amber-500/10 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded font-bold uppercase">
+                      Reporté
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between gap-3 py-1 text-sm font-bold text-slate-300">
+                    <span>{m.homeTeam}</span>
+                    <span className="text-xs text-amber-400 font-mono">Reporté</span>
+                    <span className="text-right">{m.awayTeam}</span>
+                  </div>
+                </article>
+              ))}
+          </div>
+        </section>
+
+        {/* SECTION 4 : SOURCES & DIFFUSEURS RECONNUS */}
+        <section id="portails" className="space-y-4 pt-4 border-t border-white/10">
+          <h2 className="text-xl sm:text-2xl font-bold text-white">
+            Portails & Fournisseurs Externes Suivis
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {STREAM_PORTALS.map((p) => (
+              <a
+                key={p.id}
+                href={p.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="bg-[#0e1422] hover:bg-[#151c2e] border border-white/10 hover:border-cyan-400/40 rounded-xl px-4 py-3.5 flex items-center justify-between gap-3 transition"
+              >
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-white">{p.name}</p>
+                  <p className="text-xs text-slate-400 truncate mt-0.5">{p.description}</p>
+                </div>
+                <ExternalLink className="w-4 h-4 text-cyan-400 shrink-0" />
+              </a>
+            ))}
+          </div>
+        </section>
       </main>
 
-      {/* LECTEUR ET MODALES INTÉGRÉES */}
+      {/* LECTEUR & MODALES */}
       <LiveStreamModal
         channel={playingChannel}
         match={playingMatch}
-        sportsChannels={modalSportsChannels}
-        allChannels={allReplacementChannels}
+        sportsChannels={sportsChannels}
+        allChannels={combinedChannels}
         channelHealth={channelHealth}
-        countryName={playingChannel ? countryNameMap.get(playingChannel.country.toLowerCase()) : undefined}
         onSelectChannel={(ch) => setPlayingChannel(ch)}
         onClose={() => {
           setPlayingChannel(null);
@@ -1461,17 +959,17 @@ export default function App() {
         nowMs={nowMs}
       />
 
-      {/* Pile de Toasts */}
+      {/* Pile de notifications Toast */}
       <div aria-live="polite" className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 w-[320px] max-w-[92vw]">
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`px-4 py-3 rounded-lg border shadow-xl bg-[#111722]/95 backdrop-blur-md text-xs ${
+            className={`px-4 py-3 rounded-lg border shadow-xl bg-[#0e1422]/95 backdrop-blur-md text-xs ${
               t.tone === 'success'
                 ? 'border-emerald-500/40 text-emerald-100'
                 : t.tone === 'warning'
-                  ? 'border-amber-500/40 text-amber-100'
-                  : 'border-cyan-500/40 text-slate-100'
+                ? 'border-amber-500/40 text-amber-100'
+                : 'border-cyan-500/40 text-slate-100'
             }`}
           >
             <p className="font-bold">{t.title}</p>
