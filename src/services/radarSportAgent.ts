@@ -1,3 +1,4 @@
+import { sortMatchesStrictly } from '@/src/services/channelMatcher';
 import type { CollectedMatch } from '@/src/types/tv';
 
 export interface ScoreChangeEvent {
@@ -84,39 +85,45 @@ export async function runRadarSportAgent(
   const scoreChanges: ScoreChangeEvent[] = [];
   const changedIds: string[] = [];
 
-  for (const m of radarCombined) {
+  const updatedRadar = radarCombined.map((m) => {
     const prev = prevById.get(m.id) ?? prevByKey.get(normMatchIdOrPair(m));
-    if (!prev) {
-      newMatches.push(m);
-      changedIds.push(m.id);
-    } else if (prev.homeScore !== m.homeScore || prev.awayScore !== m.awayScore) {
-      scoreChanges.push({
-        match: m,
-        previousScore: `${prev.homeScore} - ${prev.awayScore}`,
-        newScore: `${m.homeScore} - ${m.awayScore}`,
-      });
-      changedIds.push(m.id);
-    }
-  }
+    const merged: CollectedMatch = prev
+      ? {
+          ...m,
+          broadcasterHint: m.broadcasterHint || prev.broadcasterHint,
+        }
+      : m;
 
-  // Keep any non-FCTV33 / non-Crifty live matches (e.g. Tennis ATP/WTA) from the 30s collector
-  const radarKeys = new Set(radarCombined.map((m) => normMatchIdOrPair(m)));
-  const radarIds = new Set(radarCombined.map((m) => m.id));
+    if (!prev) {
+      newMatches.push(merged);
+      changedIds.push(merged.id);
+    } else if (prev.homeScore !== merged.homeScore || prev.awayScore !== merged.awayScore) {
+      scoreChanges.push({
+        match: merged,
+        previousScore: `${prev.homeScore} - ${prev.awayScore}`,
+        newScore: `${merged.homeScore} - ${merged.awayScore}`,
+      });
+      changedIds.push(merged.id);
+    }
+
+    return merged;
+  });
+
+  // Preserve non-FCTV33 / non-Crifty live matches (e.g. Tennis ATP/WTA) from Agent 1
+  const radarKeys = new Set(updatedRadar.map((m) => normMatchIdOrPair(m)));
+  const radarIds = new Set(updatedRadar.map((m) => m.id));
   const preservedOtherLive = previousLiveMatches.filter((m) => {
-    const isRadarSource = m.sourceLabel.startsWith('FCTV33') || m.sourceLabel.startsWith('Crifty TV');
+    const isRadarSource =
+      m.sourceLabel.startsWith('FCTV33') || m.sourceLabel.startsWith('Crifty TV');
     if (isRadarSource) return false;
     return !radarIds.has(m.id) && !radarKeys.has(normMatchIdOrPair(m));
   });
 
-  // Prioritize newly started or score-changed matches at the very top of liveMatches
-  const changedSet = new Set(changedIds);
-  const prioritizedRadar = [
-    ...radarCombined.filter((m) => changedSet.has(m.id)),
-    ...radarCombined.filter((m) => !changedSet.has(m.id)),
-  ];
+  // Strict deterministic league & time ordering — rows NEVER jump randomly
+  const orderedLive = sortMatchesStrictly([...updatedRadar, ...preservedOtherLive]);
 
   return {
-    liveMatches: [...prioritizedRadar, ...preservedOtherLive],
+    liveMatches: orderedLive,
     newMatches,
     scoreChanges,
     fctv33Count: fctv33Matches.length,

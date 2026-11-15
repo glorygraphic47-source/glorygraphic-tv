@@ -4,6 +4,10 @@ import { AlertTriangle, Expand, ExternalLink, Loader2, RefreshCw, Tv } from 'luc
 import { Modal } from '@/src/components/Modal';
 import { flagEmoji, type FamelackChannel } from '@/src/services/famelackApi';
 import { resolveHuhuStream } from '@/src/services/huhuApi';
+import {
+  findSameBroadcastReplacement,
+  getChannelsForMatch,
+} from '@/src/services/channelMatcher';
 import { STREAM_PORTALS } from '@/src/services/matchAgent';
 import type { ChannelHealth, CollectedMatch } from '@/src/types/tv';
 
@@ -20,140 +24,6 @@ interface LiveStreamModalProps {
 
 type PlayableSource = { kind: 'hls' | 'youtube'; url: string; openUrl?: string; label: string };
 
-const NOISE_TOKENS = new Set([
-  'hd',
-  'sd',
-  'fhd',
-  'uhd',
-  '4k',
-  '720p',
-  '1080p',
-  '480p',
-  '360p',
-  'feed',
-  'source',
-  'family',
-  'backup',
-  'raw',
-  'live',
-  'tv',
-  'fr',
-  'uk',
-  'de',
-  'es',
-  'it',
-  'pt',
-  'us',
-  'ar',
-  '1',
-  '2',
-  '3',
-  '4',
-]);
-
-function extractNameTokens(name: string): string[] {
-  return name
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
-    .trim()
-    .split(/\s+/)
-    .filter((t) => t.length >= 2 && !NOISE_TOKENS.has(t));
-}
-
-function normalizeBaseName(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/\([^)]*\)/g, '')
-    .replace(/\b(hd|sd|fhd|uhd|4k|720p|1080p|480p|360p|feed|backup|raw)\b/gi, '')
-    .replace(/[^a-z0-9]/g, '');
-}
-
-function findBestReplacementChannel(
-  broken: FamelackChannel,
-  pool: FamelackChannel[],
-  failedIds: Set<string>,
-  healthMap: Record<string, ChannelHealth>,
-  match: CollectedMatch | null
-): FamelackChannel | null {
-  const brokenTokens = new Set(extractNameTokens(broken.name));
-  const brokenBase = normalizeBaseName(broken.name);
-  const brokenCountry = broken.country.toLowerCase();
-  const brokenLangs = new Set(broken.languages);
-  const hint = (match?.broadcasterHint || '').toLowerCase();
-
-  let best: FamelackChannel | null = null;
-  let bestScore = -Infinity;
-
-  for (const cand of pool) {
-    if (cand.nanoid === broken.nanoid) continue;
-    if (failedIds.has(cand.nanoid)) continue;
-
-    const hasPlayable =
-      Boolean(cand.huhuPlayUrl) ||
-      Boolean(cand.sources.streams?.length) ||
-      Boolean(cand.sources.youtube?.length);
-    if (!hasPlayable) continue;
-
-    const health = healthMap[cand.nanoid];
-    if (health?.status === 'hors_ligne') continue;
-
-    let score = 0;
-
-    // 1. Exact/similar channel name family (e.g., BEIN 1 -> BEIN 1 FEED / CANAL+ -> CANAL+ FOOT)
-    const candBase = normalizeBaseName(cand.name);
-    if (brokenBase && candBase) {
-      if (candBase === brokenBase) score += 200;
-      else if (candBase.includes(brokenBase) || brokenBase.includes(candBase)) score += 110;
-    }
-
-    const candTokens = extractNameTokens(cand.name);
-    let sharedTokens = 0;
-    for (const t of candTokens) {
-      if (brokenTokens.has(t)) sharedTokens += 1;
-    }
-    score += sharedTokens * 90;
-
-    // 2. Same broadcast group / sport affinity
-    if (broken.groupLabel && cand.groupLabel && broken.groupLabel === cand.groupLabel) {
-      score += 35;
-    }
-    if (
-      /sport|bein|dazn|canal|rmc|eurosport|equipe|sky/i.test(
-        `${cand.name} ${cand.groupLabel ?? ''}`
-      )
-    ) {
-      score += match ? 40 : 10;
-    }
-    if (hint && cand.name.toLowerCase().includes(hint)) {
-      score += 75;
-    }
-
-    // 3. Same country & language
-    if (brokenCountry && cand.country.toLowerCase() === brokenCountry) {
-      score += 25;
-    }
-    if (cand.languages.some((l) => brokenLangs.has(l))) {
-      score += 20;
-    }
-
-    // 4. Fluidity bonus from background Fluidity Agent
-    if (health?.status === 'fluide') {
-      score += 50 + Math.max(0, 15 - Math.round((health.latencyMs ?? 500) / 100));
-    } else if (health?.status === 'moyen') {
-      score += 5;
-    }
-
-    if (score > bestScore && (score >= 45 || match !== null)) {
-      bestScore = score;
-      best = cand;
-    }
-  }
-
-  return best;
-}
-
 export function LiveStreamModal({
   channel,
   match,
@@ -168,6 +38,7 @@ export function LiveStreamModal({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
   const [resolvingHuhu, setResolvingHuhu] = useState(false);
+  const [lockedMatchChannel, setLockedMatchChannel] = useState<FamelackChannel | null>(null);
   const [resolvedHuhu, setResolvedHuhu] = useState<{
     nanoid: string;
     proxyUrl: string;
@@ -180,47 +51,53 @@ export function LiveStreamModal({
   const failoverCountRef = useRef(0);
   const isPlayingRef = useRef(false);
   const isAutoSwitchingRef = useRef(false);
+  const lastMatchInitIdRef = useRef<string | null>(null);
 
-  const replacementPool = useMemo(() => {
+  const fullPool = useMemo(() => {
     const map = new Map<string, FamelackChannel>();
-    for (const c of [...sportsChannels, ...allChannels]) {
+    for (const c of [...allChannels, ...sportsChannels]) {
       if (!map.has(c.nanoid)) map.set(c.nanoid, c);
     }
     return Array.from(map.values());
-  }, [sportsChannels, allChannels]);
+  }, [allChannels, sportsChannels]);
 
-  // Reset failover history only when modal opens or match changes (or user picks manually)
+  // Channels deterministically matched to the clicked match's league, sport & broadcaster
+  const matchedChannelsForMatch = useMemo(() => {
+    if (!match) return [];
+    const matched = getChannelsForMatch(match, fullPool, channelHealth, 12);
+    return matched.length > 0 ? matched : sportsChannels.slice(0, 10);
+  }, [match, fullPool, sportsChannels, channelHealth]);
+
+  // Reset modal session cleanly when closed
   useEffect(() => {
     if (!channel && !match) {
       failedIdsRef.current.clear();
       failoverCountRef.current = 0;
+      lastMatchInitIdRef.current = null;
+      setLockedMatchChannel(null);
       setAutoSwitchNotice(null);
+      setStreamError(null);
     }
   }, [channel, match]);
 
-  // Pick best matching sports channel when opened from a match
-  const activeChannel = useMemo(() => {
-    if (channel) return channel;
-    if (!match || sportsChannels.length === 0) return null;
-
-    const hint = (match.broadcasterHint || '').toLowerCase();
-    const healthySports = sportsChannels.filter(
-      (c) => channelHealth[c.nanoid]?.status !== 'hors_ligne' && !failedIdsRef.current.has(c.nanoid)
-    );
-    const candidates = healthySports.length > 0 ? healthySports : sportsChannels;
-
-    if (hint) {
-      const matched = candidates.find((c) => c.name.toLowerCase().includes(hint));
-      if (matched) return matched;
+  // Lock the exact initial channel for a match once when opened (never jump mid-stream when health updates!)
+  useEffect(() => {
+    if (!match) {
+      lastMatchInitIdRef.current = null;
+      setLockedMatchChannel(null);
+      return;
     }
-    const frenchSport = candidates.find(
-      (c) =>
-        c.groupLabel?.toLowerCase().includes('france sport') ||
-        c.languages.includes('fra') ||
-        /bein|canal|dazn|rmc|eurosport/i.test(c.name)
-    );
-    return frenchSport ?? candidates[0];
-  }, [channel, match, sportsChannels, channelHealth]);
+    if (channel) {
+      setLockedMatchChannel(channel);
+      return;
+    }
+    if (lastMatchInitIdRef.current !== match.id && matchedChannelsForMatch.length > 0) {
+      lastMatchInitIdRef.current = match.id;
+      setLockedMatchChannel(matchedChannelsForMatch[0]);
+    }
+  }, [match?.id, channel, matchedChannelsForMatch]);
+
+  const activeChannel = channel ?? lockedMatchChannel;
 
   const sources = useMemo<PlayableSource[]>(() => {
     if (!activeChannel) return [];
@@ -254,18 +131,18 @@ export function LiveStreamModal({
     (fallbackMessage: string) => {
       if (isAutoSwitchingRef.current) return;
 
-      // 1. Try next embedded source on the exact same channel first
+      // 1. Try next embedded source on the same channel first
       if (sourceIndex + 1 < sources.length) {
         setSourceIndex((i) => i + 1);
         return;
       }
 
-      // 2. Otherwise switch automatically to a healthy replacement channel broadcasting the same feed
-      if (activeChannel && failoverCountRef.current < 6) {
+      // 2. Strictly replace ONLY with a channel broadcasting the same match or same TV channel
+      if (activeChannel && failoverCountRef.current < 5) {
         failedIdsRef.current.add(activeChannel.nanoid);
-        const replacement = findBestReplacementChannel(
+        const replacement = findSameBroadcastReplacement(
           activeChannel,
-          replacementPool,
+          fullPool,
           failedIdsRef.current,
           channelHealth,
           match
@@ -276,19 +153,32 @@ export function LiveStreamModal({
           failoverCountRef.current += 1;
           setStreamError(null);
           setAutoSwitchNotice(
-            `Ligne instable sur ${activeChannel.name} — remplacement automatique par ${replacement.name}`
+            `Ligne instable sur ${activeChannel.name} — remplacement par ${replacement.name}`
           );
-          onSelectChannel(replacement);
+          if (match && !channel) {
+            setLockedMatchChannel(replacement);
+          } else {
+            onSelectChannel(replacement);
+          }
           return;
         }
       }
 
       setStreamError(fallbackMessage);
     },
-    [sourceIndex, sources.length, activeChannel, replacementPool, channelHealth, match, onSelectChannel]
+    [
+      sourceIndex,
+      sources.length,
+      activeChannel,
+      fullPool,
+      channelHealth,
+      match,
+      channel,
+      onSelectChannel,
+    ]
   );
 
-  // Reset source index when channel changes
+  // Reset source index when active channel changes
   useEffect(() => {
     isAutoSwitchingRef.current = false;
     isPlayingRef.current = false;
@@ -296,7 +186,6 @@ export function LiveStreamModal({
     setStreamError(null);
   }, [activeChannel?.nanoid, match?.id]);
 
-  // Clear auto-switch notice after 6 seconds
   useEffect(() => {
     if (!autoSwitchNotice) return;
     const t = window.setTimeout(() => setAutoSwitchNotice(null), 6000);
@@ -353,7 +242,7 @@ export function LiveStreamModal({
     const onFail = () => {
       if (disposed) return;
       triggerAutoFailover(
-        'Ce flux est indisponible ou géo-restreint. Essayez une autre chaîne ci-dessous.'
+        'Ce flux est indisponible ou géo-restreint. Choisissez une autre chaîne ci-dessous.'
       );
     };
 
@@ -398,26 +287,6 @@ export function LiveStreamModal({
       video.load();
     };
   }, [current?.url, current?.kind, triggerAutoFailover]);
-
-  // Proactive failover if background Fluidity Agent flags active non-playing channel as offline
-  useEffect(() => {
-    if (!activeChannel) return;
-    const h = channelHealth[activeChannel.nanoid];
-    if (h?.status === 'hors_ligne' && !isPlayingRef.current && !resolvingHuhu) {
-      triggerAutoFailover('Cette chaîne est hors ligne. Choisissez une autre chaîne ci-dessous.');
-    }
-  }, [activeChannel, channelHealth, resolvingHuhu, triggerAutoFailover]);
-
-  const suggestedSports = useMemo(() => {
-    const rank = (c: FamelackChannel) => {
-      const h = channelHealth[c.nanoid];
-      if (!h) return 1;
-      if (h.status === 'fluide') return 0;
-      if (h.status === 'moyen') return 2;
-      return 3;
-    };
-    return [...sportsChannels].sort((a, b) => rank(a) - rank(b)).slice(0, 10);
-  }, [sportsChannels, channelHealth]);
 
   if (!channel && !match) return null;
 
@@ -539,16 +408,16 @@ export function LiveStreamModal({
           </div>
         </div>
 
-        {/* If opened from a match, allow switching between live sports channels or opening FCTV33 / Huhu.to / Crifty TV */}
+        {/* Channels strictly matched to this match's league/sport + external portals */}
         {match && (
           <div className="pt-4 border-t border-white/10 space-y-3">
-            {suggestedSports.length > 0 && (
+            {matchedChannelsForMatch.length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs font-semibold text-slate-300">
-                  Changer de chaîne sportive en direct (Huhu.to & Famelack) :
+                  Chaînes diffusant ce match ({match.league}) :
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {suggestedSports.map((sc) => {
+                  {matchedChannelsForMatch.map((sc) => {
                     const selected = activeChannel?.nanoid === sc.nanoid;
                     const health = channelHealth[sc.nanoid];
                     return (
@@ -559,6 +428,7 @@ export function LiveStreamModal({
                           failedIdsRef.current.clear();
                           failoverCountRef.current = 0;
                           setAutoSwitchNotice(null);
+                          setLockedMatchChannel(sc);
                           onSelectChannel(sc);
                         }}
                         className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${

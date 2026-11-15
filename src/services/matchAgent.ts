@@ -1,3 +1,4 @@
+import { sortMatchesStrictly } from '@/src/services/channelMatcher';
 import type { CollectedMatch, MatchPhase, PortalSource, SportCategory } from '@/src/types/tv';
 
 export const STREAM_PORTALS: PortalSource[] = [
@@ -119,7 +120,11 @@ export async function runMatchCollectorAgent(signal?: AbortSignal): Promise<Agen
         Array.isArray(data.upcomingMatches) &&
         data.onlineFeedsCount > 0
       ) {
-        return data;
+        return {
+          ...data,
+          liveMatches: sortMatchesStrictly(data.liveMatches),
+          upcomingMatches: sortMatchesStrictly(data.upcomingMatches),
+        };
       }
     }
   } catch (err) {

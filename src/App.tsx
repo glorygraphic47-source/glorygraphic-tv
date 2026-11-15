@@ -32,6 +32,11 @@ import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgen
 import { runFluidityAgent } from '@/src/services/fluidityAgent';
 import { runMatchAnalysisAgent } from '@/src/services/analysisAgent';
 import { runRadarSportAgent } from '@/src/services/radarSportAgent';
+import {
+  getChannelsForMatch,
+  groupMatchesByLeague,
+  sortMatchesStrictly,
+} from '@/src/services/channelMatcher';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
 import { MatchAnalysisModal } from '@/src/components/MatchAnalysisModal';
 import { NotificationsModal } from '@/src/components/NotificationsModal';
@@ -311,12 +316,30 @@ export default function App() {
     }
   }, []);
 
-  // Collecteur global + Analyse + Fluidité (silencieux en arrière-plan toutes les 30s)
+  // Agent 1 (Programme & Compétitions) + Coordination avec Agent 2 (Radar) / Agent 3 (Fluidité) / Agent 4 (Analyse)
   const runBackgroundAgents = useCallback(async () => {
     try {
       const res = await runMatchCollectorAgent();
-      setLiveMatches(res.liveMatches);
-      setUpcomingMatches(res.upcomingMatches);
+
+      // Préserver les scores/minutes plus récents déjà captés par Radar Sport (2s)
+      setLiveMatches((prevLive) => {
+        const prevMap = new Map(prevLive.map((m) => [m.id, m]));
+        const merged = res.liveMatches.map((incoming) => {
+          const existing = prevMap.get(incoming.id);
+          if (!existing) return incoming;
+          const existingScore = Number(existing.homeScore) + Number(existing.awayScore);
+          const incomingScore = Number(incoming.homeScore) + Number(incoming.awayScore);
+          // Garder le score le plus avancé si Agent 4 vient de le détecter
+          return existingScore > incomingScore
+            ? { ...incoming, homeScore: existing.homeScore, awayScore: existing.awayScore, statusDetail: existing.statusDetail }
+            : incoming;
+        });
+        const ordered = sortMatchesStrictly(merged);
+        liveMatchesRef.current = ordered;
+        return ordered;
+      });
+
+      setUpcomingMatches(sortMatchesStrictly(res.upcomingMatches));
       setRecentMatches(res.recentMatches);
       setAgentMeta({
         collectedAt: res.collectedAt,
@@ -533,10 +556,14 @@ export default function App() {
       if (h.status === 'moyen') return 2;
       return 3;
     };
-    const sportRank = (ch: FamelackChannel) =>
-      /sport|bein|dazn|canal|rmc|eurosport|equipe|sky/i.test(`${ch.name} ${ch.groupLabel ?? ''}`)
-        ? 0
-        : 1;
+    const sportRank = (ch: FamelackChannel) => {
+      const hay = `${ch.name} ${ch.groupLabel ?? ''}`.toLowerCase();
+      if (ch.groupLabel?.toLowerCase() === 'france sport') return 0;
+      if (/bein|canal\+|canal \+|dazn|rmc|eurosport|equipe|ligue/i.test(hay)) return 1;
+      if (/sport|sky|movistar|tnt|espn|nba|nhl|nfl|arena|fox/i.test(hay)) return 2;
+      if (ch.groupLabel?.toLowerCase() === 'france' || ch.country.toLowerCase() === 'fr') return 3;
+      return 4;
+    };
 
     return combined.sort((a, b) => {
       if (sortByFluidity) {
@@ -546,7 +573,9 @@ export default function App() {
       if (a.provider !== b.provider) {
         return a.provider === 'huhu' ? -1 : 1;
       }
-      return sportRank(a) - sportRank(b);
+      const srDiff = sportRank(a) - sportRank(b);
+      if (srDiff !== 0) return srDiff;
+      return a.name.localeCompare(b.name, 'fr');
     });
   }, [
     huhuChannels,
@@ -562,7 +591,7 @@ export default function App() {
 
   // Keep live channel pool synced for Fluidity Agent & automatic channel failover
   useEffect(() => {
-    const pool = [...combinedSection2Channels.slice(0, 30), ...filteredWorldChannels.slice(0, 12)];
+    const pool = [...combinedSection2Channels.slice(0, 36), ...filteredWorldChannels.slice(0, 12)];
     channelsPoolRef.current = pool;
     if (!initialFluidityDoneRef.current && pool.length > 0) {
       initialFluidityDoneRef.current = true;
@@ -583,9 +612,11 @@ export default function App() {
 
   const modalSportsChannels = useMemo(() => {
     const huhuSport = huhuChannels.filter((c) =>
-      /sport|bein|dazn|canal|rmc|eurosport|equipe|sky/i.test(`${c.name} ${c.groupLabel ?? ''}`)
+      /sport|bein|dazn|canal|rmc|eurosport|equipe|ligue|sky|tnt|espn|nba/i.test(
+        `${c.name} ${c.groupLabel ?? ''}`
+      )
     );
-    return [...huhuSport.slice(0, 8), ...sportsChannels.slice(0, 8)];
+    return [...huhuSport.slice(0, 25), ...sportsChannels.slice(0, 15)];
   }, [huhuChannels, sportsChannels]);
 
   const allReplacementChannels = useMemo(
@@ -593,7 +624,7 @@ export default function App() {
     [huhuChannels, sportsChannels, worldChannels]
   );
 
-  // Filtered Live & Upcoming Matches (Section 3)
+  // Filtered Live & Upcoming Matches (Section 3) — strictly ordered & grouped by Competition/League
   const filterMatchList = useCallback(
     (list: CollectedMatch[]) => {
       const q = globalQuery.trim().toLowerCase();
@@ -617,6 +648,15 @@ export default function App() {
     [upcomingMatches, filterMatchList]
   );
   const visibleRecentMatches = useMemo(() => filterMatchList(recentMatches), [recentMatches, filterMatchList]);
+
+  const groupedLiveMatches = useMemo(
+    () => groupMatchesByLeague(visibleLiveMatches),
+    [visibleLiveMatches]
+  );
+  const groupedUpcomingMatches = useMemo(
+    () => groupMatchesByLeague(visibleUpcomingMatches.slice(0, matchesVisible)),
+    [visibleUpcomingMatches, matchesVisible]
+  );
 
   const toggleSubscribe = (id: string) => {
     setSubscribedIds((prev) => {
@@ -1179,63 +1219,87 @@ export default function App() {
               </div>
 
               <div className="divide-y divide-white/10">
-                {visibleLiveMatches.length > 0 ? (
-                  visibleLiveMatches.map((m) => {
-                    const analysis = matchAnalyses[m.id];
-                    const radarJustUpdated = (radarHighlightedIds[m.id] ?? 0) > nowMs;
-                    return (
-                      <div
-                        key={m.id}
-                        className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
-                          radarJustUpdated
-                            ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
-                            : 'hover:bg-white/[0.02]'
-                        }`}
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs text-cyan-300 font-medium truncate">
-                            {m.sport} · {m.league} · {m.statusDetail}
-                            {radarJustUpdated ? ' · ⚡ Mis à jour' : ''}
-                          </p>
-                          <p className="text-sm font-semibold text-white truncate mt-0.5">
-                            {m.homeTeam}{' '}
-                            <span className="font-mono-tabular text-cyan-300 mx-1">
-                              {m.homeScore} - {m.awayScore}
-                            </span>{' '}
-                            {m.awayTeam}
-                          </p>
-                          {analysis && (
-                            <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
-                              Analyse : {analysis.prediction.favoriteLabel} ({Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
-                              {analysis.homeForm.length > 0 ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}` : ''}
-                            </p>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setAnalyzingMatch(m)}
-                            title="Voir l’analyse détaillée du match"
-                            className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
-                          >
-                            <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
-                            <span className="hidden sm:inline">Analyser</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPlayingChannel(null);
-                              setPlayingMatch(m);
-                            }}
-                            className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold shrink-0 transition-colors"
-                          >
-                            <Play className="w-3 h-3 fill-current" />
-                            Lire
-                          </button>
-                        </div>
+                {groupedLiveMatches.length > 0 ? (
+                  groupedLiveMatches.map((grp) => (
+                    <div key={`${grp.sport}_${grp.league}`}>
+                      <div className="px-4 py-2 bg-white/[0.03] border-b border-white/10 flex items-center justify-between text-xs">
+                        <span className="font-bold text-cyan-300 truncate">
+                          {grp.sport} · {grp.league}
+                        </span>
+                        <span className="font-mono-tabular text-slate-400 shrink-0">
+                          {grp.matches.length}
+                        </span>
                       </div>
-                    );
-                  })
+                      <div className="divide-y divide-white/5">
+                        {grp.matches.map((m) => {
+                          const analysis = matchAnalyses[m.id];
+                          const radarJustUpdated = (radarHighlightedIds[m.id] ?? 0) > nowMs;
+                          const matchedCh = getChannelsForMatch(
+                            m,
+                            allReplacementChannels,
+                            channelHealth,
+                            1
+                          )[0];
+                          return (
+                            <div
+                              key={m.id}
+                              className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
+                                radarJustUpdated
+                                  ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                                  : 'hover:bg-white/[0.02]'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs text-slate-400 truncate">
+                                  <span className="text-rose-300 font-semibold">{m.statusDetail}</span>
+                                  {matchedCh ? ` · Chaîne : ${matchedCh.name}` : m.broadcasterHint ? ` · ${m.broadcasterHint}` : ''}
+                                  {radarJustUpdated ? ' · ⚡ Score mis à jour' : ''}
+                                </p>
+                                <p className="text-sm font-semibold text-white truncate mt-0.5">
+                                  {m.homeTeam}{' '}
+                                  <span className="font-mono-tabular text-cyan-300 mx-1">
+                                    {m.homeScore} - {m.awayScore}
+                                  </span>{' '}
+                                  {m.awayTeam}
+                                </p>
+                                {analysis && (
+                                  <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
+                                    Analyse : {analysis.prediction.favoriteLabel} (
+                                    {Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
+                                    {analysis.homeForm.length > 0
+                                      ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}`
+                                      : ''}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setAnalyzingMatch(m)}
+                                  title="Voir l’analyse détaillée du match"
+                                  className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
+                                  <span className="hidden sm:inline">Analyser</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPlayingChannel(null);
+                                    setPlayingMatch(m);
+                                  }}
+                                  className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold shrink-0 transition-colors"
+                                >
+                                  <Play className="w-3 h-3 fill-current" />
+                                  Lire
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))
                 ) : (
                   <>
                     <div className="px-4 py-3 text-xs text-slate-400">
@@ -1286,90 +1350,118 @@ export default function App() {
               </div>
             </div>
 
-            {/* Column 2: Upcoming Matches */}
+            {/* Column 2: Upcoming Matches (strictly ordered & grouped by League) */}
             <div className="bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
               <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between bg-white/[0.02]">
                 <span className="text-xs font-bold uppercase tracking-wider text-amber-300">
                   Matchs à venir ({visibleUpcomingMatches.length})
                 </span>
-                <span className="text-xs text-slate-400">Lecture & rappels</span>
+                <span className="text-xs text-slate-400">Par ligue & horaire</span>
               </div>
 
               <div className="divide-y divide-white/10">
-                {visibleUpcomingMatches.length === 0 ? (
+                {groupedUpcomingMatches.length === 0 ? (
                   <div className="px-4 py-6 text-center text-xs text-slate-400">
                     Aucun match à venir trouvé pour cette sélection.
                   </div>
                 ) : (
-                  visibleUpcomingMatches.slice(0, matchesVisible).map((m) => {
-                    const sub = subscribedIds.has(m.id);
-                    const analysis = matchAnalyses[m.id];
-                    const timeStr = new Date(m.startTimeMs).toLocaleTimeString('fr-FR', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    });
-
-                    return (
-                      <div
-                        key={m.id}
-                        className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
-                      >
-                        <div className="min-w-0">
-                          <p className="text-xs text-slate-400 truncate">
-                            {m.sport} · {m.league} ·{' '}
-                            <span className="font-mono-tabular text-amber-300">{timeStr}</span>
-                            {m.broadcasterHint ? ` · ${m.broadcasterHint}` : ''}
-                          </p>
-                          <p className="text-sm font-semibold text-white truncate mt-0.5">
-                            {m.homeTeam} <span className="text-slate-500">vs</span> {m.awayTeam}
-                          </p>
-                          {analysis && (
-                            <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
-                              Analyse : {analysis.prediction.favoriteLabel} ({Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
-                              {analysis.homeForm.length > 0 ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}` : ''}
-                            </p>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setAnalyzingMatch(m)}
-                            title="Voir l’analyse statistique"
-                            className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
-                          >
-                            <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
-                            <span className="hidden sm:inline">Analyser</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => toggleSubscribe(m.id)}
-                            aria-label={sub ? 'Retirer le rappel' : 'Me notifier'}
-                            className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors ${
-                              sub
-                                ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-300'
-                                : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            <BellRing className="w-3.5 h-3.5" />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPlayingChannel(null);
-                              setPlayingMatch(m);
-                            }}
-                            className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
-                          >
-                            <Tv className="w-3.5 h-3.5" />
-                            Lire
-                          </button>
-                        </div>
+                  groupedUpcomingMatches.map((grp) => (
+                    <div key={`up_${grp.sport}_${grp.league}`}>
+                      <div className="px-4 py-2 bg-white/[0.03] border-b border-white/10 flex items-center justify-between text-xs">
+                        <span className="font-bold text-amber-300 truncate">
+                          {grp.sport} · {grp.league}
+                        </span>
+                        <span className="font-mono-tabular text-slate-400 shrink-0">
+                          {grp.matches.length}
+                        </span>
                       </div>
-                    );
-                  })
+                      <div className="divide-y divide-white/5">
+                        {grp.matches.map((m) => {
+                          const sub = subscribedIds.has(m.id);
+                          const analysis = matchAnalyses[m.id];
+                          const matchedCh = getChannelsForMatch(
+                            m,
+                            allReplacementChannels,
+                            channelHealth,
+                            1
+                          )[0];
+                          const timeStr = new Date(m.startTimeMs).toLocaleTimeString('fr-FR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          });
+
+                          return (
+                            <div
+                              key={m.id}
+                              className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs text-slate-400 truncate">
+                                  <span className="font-mono-tabular text-amber-300 font-semibold">
+                                    {timeStr}
+                                  </span>
+                                  {matchedCh
+                                    ? ` · Chaîne : ${matchedCh.name}`
+                                    : m.broadcasterHint
+                                      ? ` · ${m.broadcasterHint}`
+                                      : ''}
+                                </p>
+                                <p className="text-sm font-semibold text-white truncate mt-0.5">
+                                  {m.homeTeam} <span className="text-slate-500">vs</span> {m.awayTeam}
+                                </p>
+                                {analysis && (
+                                  <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
+                                    Analyse : {analysis.prediction.favoriteLabel} (
+                                    {Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
+                                    {analysis.homeForm.length > 0
+                                      ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}`
+                                      : ''}
+                                  </p>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setAnalyzingMatch(m)}
+                                  title="Voir l’analyse statistique"
+                                  className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                                >
+                                  <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
+                                  <span className="hidden sm:inline">Analyser</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSubscribe(m.id)}
+                                  aria-label={sub ? 'Retirer le rappel' : 'Me notifier'}
+                                  className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors ${
+                                    sub
+                                      ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-300'
+                                      : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
+                                  }`}
+                                >
+                                  <BellRing className="w-3.5 h-3.5" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPlayingChannel(null);
+                                    setPlayingMatch(m);
+                                  }}
+                                  className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                                >
+                                  <Tv className="w-3.5 h-3.5" />
+                                  Lire
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))
                 )}
               </div>
 

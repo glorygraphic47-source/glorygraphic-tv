@@ -28,11 +28,18 @@ async function fetchPage(params: Record<string, string | undefined>): Promise<Hu
     if (v) qs.set(k, v);
   }
   const url = qs.toString() ? `${HUHU_CATALOG}?${qs.toString()}` : HUHU_CATALOG;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': 'Mozilla/5.0' },
-  });
-  if (!res.ok) throw new Error(`Huhu HTTP ${res.status}`);
-  return (await res.json()) as HuhuCatalogResponse;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: controller.signal,
+    });
+    if (!res.ok) throw new Error(`Huhu HTTP ${res.status}`);
+    return (await res.json()) as HuhuCatalogResponse;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
@@ -47,6 +54,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const cursor = Number(urlObj.searchParams.get('cursor') || '0') || 0;
 
     let pages: HuhuCatalogResponse[] = [];
+    let nextCursorVal: string | null = null;
 
     if (search) {
       const first = await fetchPage({ search });
@@ -54,26 +62,57 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (first.nextCursor) {
         const second = await fetchPage({ search, cursor: first.nextCursor });
         pages.push(second);
+        nextCursorVal = second.nextCursor ?? null;
+      } else {
+        nextCursorVal = null;
       }
     } else if (group !== 'all') {
       const first = await fetchPage({ 'filter[group]': group });
       pages.push(first);
-      let next = first.nextCursor;
-      for (let i = 0; i < 3 && next; i++) {
+      let next = first.nextCursor ?? null;
+      for (let i = 0; i < 4 && next; i++) {
         const p = await fetchPage({ 'filter[group]': group, cursor: next });
         pages.push(p);
-        next = p.nextCursor;
+        next = p.nextCursor ?? null;
       }
-    } else {
-      // Load 4 pages (1,200 channels) in parallel + France Sport channels on initial load
+      nextCursorVal = next;
+    } else if (cursor > 0) {
       const offsets = [cursor, cursor + 300, cursor + 600, cursor + 900];
-      const parallel = offsets.map((off) =>
-        fetchPage(off > 0 ? { cursor: String(off) } : {})
+      const settled = await Promise.allSettled(
+        offsets.map((off) => fetchPage({ cursor: String(off) }))
       );
-      if (cursor === 0) {
-        parallel.push(fetchPage({ 'filter[group]': 'France Sport' }));
-      }
-      pages = await Promise.all(parallel);
+      pages = settled
+        .filter((r): r is PromiseFulfilledResult<HuhuCatalogResponse> => r.status === 'fulfilled')
+        .map((r) => r.value);
+      nextCursorVal = pages[pages.length - 1]?.nextCursor ?? null;
+    } else {
+      // Initial load: fetch core catalog + France, France Sport, UK, Spain, Italy, Germany + top sports keywords in parallel
+      const requests: Array<Promise<HuhuCatalogResponse>> = [
+        fetchPage({}),
+        fetchPage({ cursor: '300' }),
+        fetchPage({ cursor: '600' }),
+        fetchPage({ cursor: '900' }),
+        fetchPage({ 'filter[group]': 'France Sport' }),
+        fetchPage({ 'filter[group]': 'France' }),
+        fetchPage({ 'filter[group]': 'France', cursor: '300' }),
+        fetchPage({ 'filter[group]': 'United Kingdom' }),
+        fetchPage({ 'filter[group]': 'Spain' }),
+        fetchPage({ 'filter[group]': 'Italy' }),
+        fetchPage({ 'filter[group]': 'Germany' }),
+        fetchPage({ search: 'bein' }),
+        fetchPage({ search: 'canal' }),
+        fetchPage({ search: 'dazn' }),
+        fetchPage({ search: 'rmc' }),
+        fetchPage({ search: 'eurosport' }),
+        fetchPage({ search: 'sky sport' }),
+        fetchPage({ search: 'tf1' }),
+      ];
+
+      const settled = await Promise.allSettled(requests);
+      pages = settled
+        .filter((r): r is PromiseFulfilledResult<HuhuCatalogResponse> => r.status === 'fulfilled')
+        .map((r) => r.value);
+      nextCursorVal = pages[3]?.nextCursor ?? '1200';
     }
 
     const seen = new Set<string>();
@@ -87,19 +126,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     const groups =
-      pages[0]?.features?.filter?.find((f) => f.id === 'group')?.values ?? [];
-
-    const lastMainPage =
-      group === 'all' && !search && cursor === 0 ? pages[3] : pages[pages.length - 1];
-    const nextCursor = lastMainPage?.nextCursor ?? null;
+      pages.find((p) => p.features?.filter?.some((f) => f.id === 'group'))?.features?.filter?.find(
+        (f) => f.id === 'group'
+      )?.values ?? [];
 
     res.statusCode = 200;
     res.end(
       JSON.stringify({
         items,
         groups,
-        nextCursor: nextCursor ? Number(nextCursor) : null,
-        hasMore: Boolean(nextCursor) && items.length >= 300,
+        nextCursor: nextCursorVal ? Number(nextCursorVal) : null,
+        hasMore: Boolean(nextCursorVal) && items.length >= 250,
       })
     );
   } catch (err) {
