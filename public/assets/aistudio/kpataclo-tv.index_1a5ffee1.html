@@ -1,0 +1,1204 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Bell,
+  BellRing,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  Globe,
+  Heart,
+  MonitorPlay,
+  Play,
+  Radio,
+  RefreshCw,
+  Search,
+  Tv,
+} from 'lucide-react';
+import {
+  BROADCAST_HERO_IMAGE,
+  CHAINES,
+  CHAINES_MONDE,
+  CONTINENT_LABELS,
+  COUNTRIES,
+  MATCHS_BASE,
+  SOURCES,
+  SPORT_IMAGES,
+  createInitialUpcomingPrograms,
+} from '@/src/data/tvData';
+import { fetchSportsDbMatches } from '@/src/services/sportsApi';
+import { PlayerModal } from '@/src/components/PlayerModal';
+import { NotificationsModal } from '@/src/components/NotificationsModal';
+import { PreferencesModal } from '@/src/components/PreferencesModal';
+import type {
+  LiveMatch,
+  NotificationHistoryItem,
+  PlaybackMode,
+  PlayerTarget,
+  SportCategory,
+  ToastMessage,
+  TvChannel,
+  UpcomingProgram,
+  WorldChannel,
+} from '@/src/types/tv';
+
+const STORAGE_FAV_MATCHES = 'ggtv_fav_matches';
+const STORAGE_FAV_SPORTS = 'ggtv_fav_sports';
+const STORAGE_FAV_TEAMS = 'ggtv_fav_teams';
+const STORAGE_SUBS = 'ggtv_notif_subs';
+
+function readStoredSet(key: string, fallback: string[] = []): Set<string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return new Set(fallback);
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return new Set(parsed.map(String));
+  } catch {
+    // Ignore malformed storage
+  }
+  return new Set(fallback);
+}
+
+function formatCountdown(kickoffAt: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((kickoffAt - nowMs) / 1000));
+  const min = Math.floor(diffSec / 60);
+  const sec = diffSec % 60;
+  return `${String(min).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+}
+
+export default function App() {
+  // Core data & API state
+  const [matches, setMatches] = useState<LiveMatch[]>(MATCHS_BASE);
+  const [upcomingPrograms] = useState<UpcomingProgram[]>(() => createInitialUpcomingPrograms());
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [apiStatus, setApiStatus] = useState<'loading' | 'live' | 'fallback'>('loading');
+  const [statusBanner, setStatusBanner] = useState('Synchronisation avec l’API TheSportsDB en cours...');
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // User preferences & favorites (persisted)
+  const [favoriteMatchIds, setFavoriteMatchIds] = useState<Set<string>>(() =>
+    readStoredSet(STORAGE_FAV_MATCHES)
+  );
+  const [favoriteSports, setFavoriteSports] = useState<Set<string>>(() =>
+    readStoredSet(STORAGE_FAV_SPORTS)
+  );
+  const [favoriteTeams, setFavoriteTeams] = useState<Set<string>>(() =>
+    readStoredSet(STORAGE_FAV_TEAMS)
+  );
+  const [subscribedIds, setSubscribedIds] = useState<Set<string>>(() =>
+    readStoredSet(STORAGE_SUBS, ['p1'])
+  );
+
+  // Filters & playback mode
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('embedded');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeSportFilter, setActiveSportFilter] = useState<string>('Tous');
+  const [activeChannelCategory, setActiveChannelCategory] = useState<string>('Toutes');
+
+  // World directory filters
+  const [worldSearch, setWorldSearch] = useState('');
+  const [worldLanguage, setWorldLanguage] = useState('Toutes');
+  const [worldContinent, setWorldContinent] = useState<'Tous' | 'afrique' | 'europe' | 'ameriques'>('Tous');
+  const [worldType, setWorldType] = useState<'Tous' | 'nationale' | 'internationale'>('Tous');
+
+  // Modals & notifications
+  const [playerTarget, setPlayerTarget] = useState<PlayerTarget | null>(null);
+  const [notifModalOpen, setNotifModalOpen] = useState(false);
+  const [prefModalOpen, setPrefModalOpen] = useState(false);
+  const [notifHistory, setNotifHistory] = useState<NotificationHistoryItem[]>([]);
+  const [unreadNotifCount, setUnreadNotifCount] = useState(0);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [brokenImageKeys, setBrokenImageKeys] = useState<Set<string>>(new Set());
+
+  const [permissionStatus, setPermissionStatus] = useState<NotificationPermission | 'unsupported'>(() => {
+    if (typeof window === 'undefined' || !('Notification' in window)) return 'unsupported';
+    return Notification.permission;
+  });
+
+  const channelRailRef = useRef<HTMLDivElement | null>(null);
+  const triggeredKickoffsRef = useRef<Set<string>>(new Set());
+
+  const pushToast = useCallback(
+    (title: string, message: string, tone: ToastMessage['tone'] = 'info') => {
+      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [...prev.slice(-3), { id, title, message, tone }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 4500);
+    },
+    []
+  );
+
+  const fireKickoffAlert = useCallback(
+    (title: string, body: string) => {
+      const entry: NotificationHistoryItem = {
+        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        title,
+        body,
+        timestamp: Date.now(),
+      };
+      setNotifHistory((prev) => [entry, ...prev].slice(0, 20));
+      setUnreadNotifCount((c) => c + 1);
+      pushToast(title, body, 'success');
+
+      if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+        try {
+          new Notification(title, { body });
+        } catch {
+          // Ignore environments blocking Notification constructor
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const syncWithApi = useCallback(
+    async (showFeedback = false) => {
+      setIsSyncing(true);
+      const result = await fetchSportsDbMatches();
+      setMatches(result.matches);
+      setApiStatus(result.status);
+      setStatusBanner(result.message);
+      setIsSyncing(false);
+
+      if (showFeedback) {
+        pushToast(
+          result.status === 'live' ? 'API synchronisée' : 'Mode secours actif',
+          result.message,
+          result.status === 'live' ? 'success' : 'warning'
+        );
+      }
+    },
+    [pushToast]
+  );
+
+  // Initial API sync on mount
+  useEffect(() => {
+    const controller = new AbortController();
+    setIsSyncing(true);
+    fetchSportsDbMatches(controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      setMatches(result.matches);
+      setApiStatus(result.status);
+      setStatusBanner(result.message);
+      setIsSyncing(false);
+    });
+    return () => controller.abort();
+  }, []);
+
+  // Persist user sets
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_FAV_MATCHES, JSON.stringify([...favoriteMatchIds]));
+      localStorage.setItem(STORAGE_FAV_SPORTS, JSON.stringify([...favoriteSports]));
+      localStorage.setItem(STORAGE_FAV_TEAMS, JSON.stringify([...favoriteTeams]));
+      localStorage.setItem(STORAGE_SUBS, JSON.stringify([...subscribedIds]));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [favoriteMatchIds, favoriteSports, favoriteTeams, subscribedIds]);
+
+  // 1-second clock tick for upcoming countdowns & kickoff alerts
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+
+      upcomingPrograms.forEach((prog) => {
+        if (
+          subscribedIds.has(prog.id) &&
+          prog.kickoffAt <= current &&
+          !triggeredKickoffsRef.current.has(prog.id)
+        ) {
+          triggeredKickoffsRef.current.add(prog.id);
+          fireKickoffAlert(
+            `Coup d’envoi : ${prog.eq1} — ${prog.eq2}`,
+            `${prog.competition} démarre maintenant sur ${prog.chaine}.`
+          );
+        }
+      });
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [upcomingPrograms, subscribedIds, fireKickoffAlert]);
+
+  const sportTabs = useMemo(() => {
+    const unique = Array.from(new Set(matches.map((m) => m.sport)));
+    return ['Tous', ...unique, 'Favoris'];
+  }, [matches]);
+
+  const availableTeams = useMemo(() => {
+    const teams = new Set<string>();
+    matches.forEach((m) => {
+      teams.add(m.eq1);
+      teams.add(m.eq2);
+    });
+    upcomingPrograms.forEach((p) => {
+      teams.add(p.eq1);
+      teams.add(p.eq2);
+    });
+    return Array.from(teams).sort((a, b) => a.localeCompare(b, 'fr'));
+  }, [matches, upcomingPrograms]);
+
+  const availableSports = useMemo(() => {
+    const sports = new Set<string>(['Football', 'Basketball', 'Tennis', 'Rugby']);
+    matches.forEach((m) => sports.add(m.sport));
+    return Array.from(sports);
+  }, [matches]);
+
+  const isMatchFavorite = useCallback(
+    (m: LiveMatch) =>
+      favoriteMatchIds.has(m.id) ||
+      favoriteSports.has(m.sport) ||
+      favoriteTeams.has(m.eq1) ||
+      favoriteTeams.has(m.eq2),
+    [favoriteMatchIds, favoriteSports, favoriteTeams]
+  );
+
+  const filteredMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return matches.filter((m) => {
+      if (activeSportFilter === 'Favoris' && !isMatchFavorite(m)) return false;
+      if (
+        activeSportFilter !== 'Tous' &&
+        activeSportFilter !== 'Favoris' &&
+        m.sport !== activeSportFilter
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        m.eq1.toLowerCase().includes(q) ||
+        m.eq2.toLowerCase().includes(q) ||
+        m.competition.toLowerCase().includes(q) ||
+        m.sport.toLowerCase().includes(q) ||
+        m.sourceName.toLowerCase().includes(q)
+      );
+    });
+  }, [matches, searchQuery, activeSportFilter, isMatchFavorite]);
+
+  const channelCategories = useMemo(
+    () => ['Toutes', 'Canal+ Sport', 'beIN Sports', 'Nationales', 'Internationales'],
+    []
+  );
+
+  const filteredChannels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return CHAINES.filter((c) => {
+      if (activeChannelCategory === 'Canal+ Sport' && c.groupe !== 'Canal+ Sport') return false;
+      if (activeChannelCategory === 'beIN Sports' && c.groupe !== 'beIN Sports') return false;
+      if (activeChannelCategory === 'Nationales' && c.type !== 'nationale') return false;
+      if (activeChannelCategory === 'Internationales' && c.type !== 'internationale') return false;
+      if (!q) return true;
+      return (
+        c.nom.toLowerCase().includes(q) ||
+        c.programme.toLowerCase().includes(q) ||
+        c.groupe.toLowerCase().includes(q)
+      );
+    });
+  }, [activeChannelCategory, searchQuery]);
+
+  const worldLanguages = useMemo(
+    () => ['Toutes', ...Array.from(new Set(CHAINES_MONDE.map((c) => c.langue))).sort()],
+    []
+  );
+
+  const groupedWorldChannels = useMemo(() => {
+    const q = worldSearch.trim().toLowerCase();
+    const filtered = CHAINES_MONDE.filter((ch) => {
+      const country = COUNTRIES[ch.pays];
+      if (!country) return false;
+      if (worldContinent !== 'Tous' && country.continent !== worldContinent) return false;
+      if (worldType !== 'Tous' && ch.type !== worldType) return false;
+      if (worldLanguage !== 'Toutes' && ch.langue !== worldLanguage) return false;
+      if (!q) return true;
+      return (
+        ch.nom.toLowerCase().includes(q) ||
+        country.nom.toLowerCase().includes(q) ||
+        ch.langue.toLowerCase().includes(q) ||
+        ch.description.toLowerCase().includes(q)
+      );
+    });
+
+    const byCountry = new Map<string, WorldChannel[]>();
+    filtered.forEach((ch) => {
+      const list = byCountry.get(ch.pays) ?? [];
+      list.push(ch);
+      byCountry.set(ch.pays, list);
+    });
+    return Array.from(byCountry.entries());
+  }, [worldSearch, worldContinent, worldType, worldLanguage]);
+
+  const openTarget = (target: PlayerTarget) => {
+    if (playbackMode === 'external') {
+      const link = document.createElement('a');
+      link.href = target.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.click();
+      pushToast('Ouverture externe', `Flux ouvert dans un nouvel onglet : ${target.title}`, 'info');
+      return;
+    }
+    setPlayerTarget({ ...target, startInDemo: true });
+  };
+
+  const handleOpenMatch = (m: LiveMatch) => {
+    openTarget({
+      title: `${m.eq1} vs ${m.eq2}`,
+      subtitle: `${m.competition} · ${m.sourceName}`,
+      sport: m.sport,
+      eq1: m.eq1,
+      eq2: m.eq2,
+      score: m.score,
+      minute: m.minute,
+      url: m.streamUrl,
+    });
+  };
+
+  const handleOpenChannel = (ch: TvChannel) => {
+    openTarget({
+      title: ch.nom,
+      subtitle: `${ch.groupe} · ${ch.programme}`,
+      sport: 'Football',
+      url: ch.url,
+    });
+  };
+
+  const handleOpenWorldChannel = (ch: WorldChannel) => {
+    const country = COUNTRIES[ch.pays];
+    openTarget({
+      title: ch.nom,
+      subtitle: `${country ? country.nom : ''} · ${ch.langue}`,
+      sport: 'Autre',
+      url: ch.url,
+    });
+  };
+
+  const toggleMatchFavorite = (id: string) => {
+    setFavoriteMatchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSubscription = (id: string) => {
+    const prog = upcomingPrograms.find((p) => p.id === id);
+    setSubscribedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+        if (prog) {
+          pushToast('Alerte retirée', `${prog.eq1} — ${prog.eq2}`, 'info');
+        }
+      } else {
+        next.add(id);
+        if (prog) {
+          pushToast('Alerte programmée', `Notification active pour ${prog.eq1} — ${prog.eq2}`, 'success');
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleShareLink = async () => {
+    const url = window.location.href;
+    try {
+      await navigator.clipboard.writeText(url);
+      pushToast('Lien copié', 'L’adresse de GloryGraphic TV a été copiée dans le presse-papiers.', 'success');
+    } catch {
+      pushToast('Lien prêt', url, 'info');
+    }
+  };
+
+  const handleRequestPermission = async () => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setPermissionStatus('unsupported');
+      return;
+    }
+    try {
+      const res = await Notification.requestPermission();
+      setPermissionStatus(res);
+      pushToast(
+        res === 'granted' ? 'Notifications autorisées' : 'Autorisation refusée',
+        res === 'granted'
+          ? 'Vous recevrez les alertes push au coup d’envoi.'
+          : 'Les alertes resteront affichées dans l’interface.',
+        res === 'granted' ? 'success' : 'warning'
+      );
+    } catch {
+      setPermissionStatus('unsupported');
+    }
+  };
+
+  const scrollChannelRail = (direction: 'left' | 'right') => {
+    const el = channelRailRef.current;
+    if (!el) return;
+    el.scrollBy({ left: direction === 'left' ? -240 : 240, behavior: 'smooth' });
+  };
+
+  const totalPreferencesCount = favoriteSports.size + favoriteTeams.size + favoriteMatchIds.size;
+
+  const markImageBroken = (key: string) => {
+    setBrokenImageKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  };
+
+  return (
+    <div className="min-h-screen bg-[#0A0E14] text-slate-100">
+      {/* ===== TOP BAR (Strict 3-Zone Contract) ===== */}
+      <header className="sticky top-0 z-40 bg-[#0A0E14]/92 backdrop-blur-md border-b border-white/10">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+          <a
+            href="#top"
+            className="text-xl font-display font-extrabold tracking-wide text-white whitespace-nowrap shrink-0"
+          >
+            Glory<span className="text-cyan-400">Graphic</span> TV
+          </a>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
+            <a href="#directs" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              Directs
+            </a>
+            <a href="#avenir" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              À venir
+            </a>
+            <a href="#chaines" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              Chaînes
+            </a>
+            <a href="#annuaire" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              Annuaire
+            </a>
+          </nav>
+
+          <button
+            type="button"
+            onClick={() => syncWithApi(true)}
+            disabled={isSyncing}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            {isSyncing ? 'Synchronisation…' : 'Actualiser API'}
+          </button>
+        </div>
+      </header>
+
+      <main id="top" className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-12 pb-20">
+        {/* ===== WORKSPACE TOOLBAR & STATUS ===== */}
+        <section aria-label="Barre de contrôle" className="space-y-4">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div className="relative flex-1 min-w-[240px] max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Rechercher équipe, compétition, sport…"
+                aria-label="Rechercher équipe, compétition, sport"
+                className="w-full bg-[#111722] border border-white/10 focus:border-cyan-400/60 rounded-lg pl-10 pr-4 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 outline-none transition-colors"
+              />
+            </div>
+
+            <div className="flex items-center gap-2.5 flex-wrap">
+              {/* Segmented Playback Mode */}
+              <div
+                role="group"
+                aria-label="Mode de lecture"
+                className="flex items-center bg-[#111722] border border-white/10 rounded-lg p-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => setPlaybackMode('embedded')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    playbackMode === 'embedded'
+                      ? 'bg-cyan-400 text-[#0A0E14]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <MonitorPlay className="w-3.5 h-3.5" />
+                  Intégré
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPlaybackMode('external')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                    playbackMode === 'external'
+                      ? 'bg-cyan-400 text-[#0A0E14]'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Externe
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setPrefModalOpen(true)}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Heart className="w-3.5 h-3.5 text-rose-400" />
+                Favoris
+                {totalPreferencesCount > 0 && (
+                  <span className="font-mono-tabular text-rose-300">({totalPreferencesCount})</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setUnreadNotifCount(0);
+                  setNotifModalOpen(true);
+                }}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Bell className="w-3.5 h-3.5 text-cyan-400" />
+                Alertes
+                {unreadNotifCount > 0 && (
+                  <span className="font-mono-tabular text-cyan-300">({unreadNotifCount})</span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleShareLink}
+                className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5 text-slate-400" />
+                Partager
+              </button>
+            </div>
+          </div>
+
+          {/* API Status & 4-Column Tabular KPI Strip */}
+          <div className="bg-[#111722] border border-white/10 rounded-xl overflow-hidden">
+            <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between gap-4 flex-wrap text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span
+                  className={`font-semibold ${
+                    apiStatus === 'live'
+                      ? 'text-emerald-400'
+                      : apiStatus === 'fallback'
+                        ? 'text-amber-300'
+                        : 'text-cyan-300'
+                  }`}
+                >
+                  {apiStatus === 'live'
+                    ? 'API TheSportsDB active'
+                    : apiStatus === 'fallback'
+                      ? 'Mode local secours'
+                      : 'Connexion API'}
+                </span>
+                <span aria-hidden="true" className="text-slate-600">·</span>
+                <span className="text-slate-300 truncate">{statusBanner}</span>
+              </div>
+              <span className="font-mono-tabular text-slate-400 shrink-0">
+                Clé API v1/123 · {new Date(nowMs).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-white/10">
+              <div className="px-5 py-4">
+                <p className="text-xs text-slate-400 font-medium">Matchs suivis</p>
+                <p className="font-mono-tabular text-2xl font-bold text-white mt-1">{matches.length}</p>
+              </div>
+              <div className="px-5 py-4">
+                <p className="text-xs text-slate-400 font-medium">Programmes à venir</p>
+                <p className="font-mono-tabular text-2xl font-bold text-white mt-1">{upcomingPrograms.length}</p>
+              </div>
+              <div className="px-5 py-4">
+                <p className="text-xs text-slate-400 font-medium">Disciplines couvertes</p>
+                <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
+                  {new Set(matches.map((m) => m.sport)).size}
+                </p>
+              </div>
+              <div className="px-5 py-4">
+                <p className="text-xs text-slate-400 font-medium">Chaînes & annuaire</p>
+                <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
+                  {CHAINES.length + CHAINES_MONDE.length}
+                </p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* ===== SECTION 1 : MATCHS EN DIRECT ===== */}
+        <section id="directs" className="scroll-mt-24 space-y-5">
+          <div className="flex items-end justify-between gap-4 flex-wrap">
+            <div>
+              <h1 className="text-3xl sm:text-4xl font-display font-bold tracking-tight text-white text-balance">
+                Matchs en direct & résultats synchronisés
+              </h1>
+              <p className="text-sm text-slate-400 mt-1">
+                Flux sportifs en temps réel, scores actualisés via TheSportsDB et lecteur intégré.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-1.5 bg-[#111722] border border-white/10 rounded-lg p-1 flex-wrap">
+              {sportTabs.map((tab) => {
+                const active = activeSportFilter === tab;
+                return (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() => setActiveSportFilter(tab)}
+                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-cyan-400 text-[#0A0E14]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {filteredMatches.length === 0 ? (
+            <div className="bg-[#111722] border border-white/10 rounded-xl p-10 text-center space-y-3">
+              <p className="text-sm text-slate-300">
+                Aucun match ne correspond à votre recherche ou filtre actif.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setActiveSportFilter('Tous');
+                }}
+                className="px-4 py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors"
+              >
+                Réinitialiser les filtres
+              </button>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+              {filteredMatches.map((m) => {
+                const fav = isMatchFavorite(m);
+                const imgKey = `match_${m.id}`;
+                const imgSrc = SPORT_IMAGES[m.sport] ?? BROADCAST_HERO_IMAGE;
+
+                return (
+                  <article
+                    key={m.id}
+                    className="group bg-[#111722] border border-white/10 hover:border-cyan-400/40 rounded-xl overflow-hidden transition-colors flex flex-col"
+                  >
+                    <div className="relative aspect-video bg-[#0B0F17] overflow-hidden">
+                      {!brokenImageKeys.has(imgKey) ? (
+                        <img
+                          src={imgSrc}
+                          alt={`${m.eq1} contre ${m.eq2} — ${m.competition}`}
+                          referrerPolicy="no-referrer"
+                          onError={() => markImageBroken(imgKey)}
+                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                        />
+                      ) : (
+                        <div className="w-full h-full bg-gradient-to-br from-slate-800 to-slate-950 flex flex-col items-center justify-center gap-2 text-slate-400">
+                          <Tv className="w-7 h-7" />
+                          <span className="text-xs font-medium">{m.sport}</span>
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-[#111722] via-black/30 to-transparent" />
+                      <div className="absolute bottom-3 left-4 right-4 flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold text-rose-400 tracking-wide">EN DIRECT</span>
+                        <span className="font-mono-tabular text-slate-200">
+                          {m.minute > 0 ? `${m.minute}ᵉ min` : 'En cours'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-5 flex-1 flex flex-col justify-between gap-4">
+                      <div>
+                        {/* Unboxed metadata with typographic separator */}
+                        <div className="flex items-center gap-2 text-xs text-slate-400 mb-2.5 truncate">
+                          <span className="text-cyan-300 font-semibold">{m.sport}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="truncate">{m.competition}</span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="min-w-0 space-y-1">
+                            <p className="font-bold text-base text-white truncate">{m.eq1}</p>
+                            <p className="font-medium text-sm text-slate-300 truncate">{m.eq2}</p>
+                          </div>
+
+                          {m.score && (
+                            <div className="font-mono-tabular text-2xl font-bold text-white shrink-0 flex flex-col items-end leading-tight">
+                              <span>{m.score[0]}</span>
+                              <span className="text-slate-400 text-lg">{m.score[1]}</span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3">
+                        <span className="text-xs text-slate-400 truncate">{m.sourceName}</span>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => toggleMatchFavorite(m.id)}
+                            aria-label={fav ? 'Retirer des favoris' : 'Ajouter aux favoris'}
+                            className={`w-9 h-9 rounded-lg border flex items-center justify-center transition-colors ${
+                              fav
+                                ? 'bg-rose-500/15 border-rose-400/50 text-rose-400'
+                                : 'bg-white/[0.03] border-white/10 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            <Heart className={`w-4 h-4 ${fav ? 'fill-current' : ''}`} />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => handleOpenMatch(m)}
+                            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Play className="w-3.5 h-3.5 fill-current" />
+                            {playbackMode === 'external' ? 'Ouvrir' : 'Regarder'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* ===== SECTION 2 : PROGRAMMES À VENIR ===== */}
+        <section id="avenir" className="scroll-mt-24 space-y-5">
+          <div className="flex items-end justify-between gap-4 flex-wrap">
+            <div>
+              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white">
+                Programmes à venir & alertes coup d’envoi
+              </h2>
+              <p className="text-sm text-slate-400 mt-1">
+                Activez « Me notifier » pour déclencher une alerte automatique à l’heure du match.
+              </p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+            {upcomingPrograms.map((p) => {
+              const subscribed = subscribedIds.has(p.id);
+              const started = p.kickoffAt <= nowMs;
+
+              return (
+                <article
+                  key={p.id}
+                  className="bg-[#111722] border border-white/10 rounded-xl p-5 flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 text-xs text-slate-400 mb-2">
+                      <span>{p.sport} · {p.competition}</span>
+                      <span className="font-mono-tabular font-semibold text-amber-300">
+                        {started ? 'En cours' : formatCountdown(p.kickoffAt, nowMs)}
+                      </span>
+                    </div>
+                    <h3 className="text-base font-bold text-white">
+                      {p.eq1} <span className="text-slate-500 font-normal">vs</span> {p.eq2}
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-1">Diffusion : {p.chaine}</p>
+                  </div>
+
+                  <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => toggleSubscription(p.id)}
+                      className={`flex items-center gap-1.5 px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        subscribed
+                          ? 'bg-cyan-400/15 border-cyan-400/50 text-cyan-200'
+                          : 'bg-white/[0.03] border-white/10 text-slate-200 hover:border-white/25'
+                      }`}
+                    >
+                      <BellRing className="w-3.5 h-3.5" />
+                      {subscribed ? 'Alerte activée' : 'Me notifier'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ch = CHAINES.find((c) => c.nom === p.chaine) ?? CHAINES[0];
+                        openTarget({
+                          title: `${p.eq1} vs ${p.eq2}`,
+                          subtitle: `${p.competition} · ${p.chaine}`,
+                          sport: p.sport,
+                          eq1: p.eq1,
+                          eq2: p.eq2,
+                          url: ch.url,
+                        });
+                      }}
+                      className="text-xs font-semibold text-slate-300 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      Aperçu chaîne
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* ===== SECTION 3 : CHAÎNES EN DIRECT ===== */}
+        <section id="chaines" className="scroll-mt-24 space-y-5">
+          <div className="flex items-end justify-between gap-4 flex-wrap">
+            <div>
+              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white">
+                Chaînes sportives en direct
+              </h2>
+              <p className="text-sm text-slate-400 mt-1">
+                {filteredChannels.length} chaîne{filteredChannels.length > 1 ? 's' : ''} disponible{filteredChannels.length > 1 ? 's' : ''}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 max-w-full">
+              <button
+                type="button"
+                onClick={() => scrollChannelRail('left')}
+                aria-label="Défiler les catégories vers la gauche"
+                className="w-9 h-9 rounded-lg border border-white/10 bg-[#111722] hover:bg-white/10 flex items-center justify-center text-slate-300 shrink-0"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+
+              <div
+                ref={channelRailRef}
+                className="no-scrollbar flex items-center gap-1.5 overflow-x-auto bg-[#111722] border border-white/10 rounded-lg p-1"
+              >
+                {channelCategories.map((cat) => {
+                  const active = activeChannelCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setActiveChannelCategory(cat)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-cyan-400 text-[#0A0E14]'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => scrollChannelRail('right')}
+                aria-label="Défiler les catégories vers la droite"
+                className="w-9 h-9 rounded-lg border border-white/10 bg-[#111722] hover:bg-white/10 flex items-center justify-center text-slate-300 shrink-0"
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {filteredChannels.map((ch) => (
+              <article
+                key={ch.id}
+                className="bg-[#111722] border border-white/10 hover:border-cyan-400/40 rounded-xl p-5 flex flex-col justify-between gap-4 transition-colors"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-400 mb-2">
+                    <span>{ch.groupe} · {ch.type === 'nationale' ? 'Nationale' : 'Internationale'}</span>
+                    <span className="text-emerald-400 font-semibold">En ligne</span>
+                  </div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <Radio className="w-4 h-4 text-cyan-400 shrink-0" />
+                    {ch.nom}
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1.5">{ch.programme}</p>
+                </div>
+
+                <div className="pt-3 border-t border-white/10 flex items-center justify-between gap-3">
+                  <button
+                    type="button"
+                    onClick={() => handleOpenChannel(ch)}
+                    className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    {playbackMode === 'external' ? 'Ouvrir la chaîne' : 'Lancer le flux'}
+                  </button>
+
+                  <a
+                    href={ch.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-xs text-slate-400 hover:text-cyan-300 transition-colors whitespace-nowrap shrink-0"
+                  >
+                    Site officiel
+                  </a>
+                </div>
+              </article>
+            ))}
+          </div>
+        </section>
+
+        {/* ===== SECTION 4 : ANNUAIRE TV MONDIAL ===== */}
+        <section id="annuaire" className="scroll-mt-24 space-y-5">
+          <div className="flex items-end justify-between gap-4 flex-wrap">
+            <div>
+              <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
+                <Globe className="w-6 h-6 text-cyan-400" />
+                Annuaire TV mondial
+              </h2>
+              <p className="text-sm text-slate-400 mt-1">
+                Chaînes publiques et sportives vérifiées par pays, continent et langue.
+              </p>
+            </div>
+          </div>
+
+          {/* World filters */}
+          <div className="bg-[#111722] border border-white/10 rounded-xl p-4 flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3 flex-wrap">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="search"
+                  value={worldSearch}
+                  onChange={(e) => setWorldSearch(e.target.value)}
+                  placeholder="Chaîne, pays, langue…"
+                  aria-label="Filtrer l'annuaire mondial"
+                  className="w-52 bg-[#0A0E14] border border-white/10 focus:border-cyan-400/60 rounded-lg pl-8 pr-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 outline-none"
+                />
+              </div>
+
+              <select
+                value={worldLanguage}
+                onChange={(e) => setWorldLanguage(e.target.value)}
+                aria-label="Filtrer par langue"
+                className="bg-[#0A0E14] border border-white/10 rounded-lg px-3 py-2 text-xs font-semibold text-slate-200 outline-none focus:border-cyan-400/60"
+              >
+                {worldLanguages.map((lang) => (
+                  <option key={lang} value={lang}>
+                    {lang === 'Toutes' ? 'Toutes les langues' : lang}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center bg-[#0A0E14] border border-white/10 rounded-lg p-1">
+                {(['Tous', 'afrique', 'europe', 'ameriques'] as const).map((cont) => (
+                  <button
+                    key={cont}
+                    type="button"
+                    onClick={() => setWorldContinent(cont)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      worldContinent === cont
+                        ? 'bg-cyan-400 text-[#0A0E14]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {cont === 'Tous' ? 'Tous continents' : CONTINENT_LABELS[cont]}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center bg-[#0A0E14] border border-white/10 rounded-lg p-1">
+                {(['Tous', 'nationale', 'internationale'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setWorldType(t)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                      worldType === t
+                        ? 'bg-cyan-400 text-[#0A0E14]'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {t === 'Tous' ? 'Tous types' : t === 'nationale' ? 'Nationale' : 'Internationale'}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {groupedWorldChannels.length === 0 ? (
+            <div className="bg-[#111722] border border-white/10 rounded-xl p-8 text-center">
+              <p className="text-sm text-slate-400">Aucune chaîne ne correspond à ces critères.</p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {groupedWorldChannels.map(([countryCode, list]) => {
+                const country = COUNTRIES[countryCode];
+                if (!country) return null;
+                return (
+                  <div
+                    key={countryCode}
+                    className="bg-[#111722] border border-white/10 rounded-xl overflow-hidden"
+                  >
+                    <div className="px-5 py-3 border-b border-white/10 flex items-center justify-between gap-3 bg-white/[0.02]">
+                      <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                        <span>{country.flag}</span>
+                        <span>{country.nom}</span>
+                      </h3>
+                      <span className="text-xs text-slate-400">
+                        {CONTINENT_LABELS[country.continent]} · {list.length} chaîne{list.length > 1 ? 's' : ''}
+                      </span>
+                    </div>
+
+                    <div className="divide-y divide-white/10">
+                      {list.map((ch) => (
+                        <div
+                          key={ch.id}
+                          className="px-5 py-3.5 flex items-center justify-between gap-4 flex-wrap hover:bg-white/[0.02] transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-sm font-semibold text-slate-100">{ch.nom}</p>
+                            <p className="text-xs text-slate-400 mt-0.5">
+                              {ch.langue} · {ch.type === 'nationale' ? 'Nationale' : 'Internationale'} · {ch.description}
+                            </p>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenWorldChannel(ch)}
+                              className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+                            >
+                              Regarder
+                            </button>
+                            <a
+                              href={ch.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="p-2 rounded-lg border border-white/10 text-slate-400 hover:text-white transition-colors"
+                              aria-label={`Ouvrir ${ch.nom}`}
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </a>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* ===== SECTION 5 : SOURCES & DIFFUSEURS ===== */}
+        <section id="sources" className="space-y-4">
+          <h2 className="text-2xl sm:text-3xl font-display font-bold text-white">
+            Sources & diffuseurs suivis
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            {SOURCES.map((src) => (
+              <a
+                key={src.id}
+                href={src.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="bg-[#111722] border border-white/10 hover:border-cyan-400/40 rounded-xl p-5 flex items-start justify-between gap-3 transition-colors"
+              >
+                <div>
+                  <p className="text-sm font-bold text-white">{src.nom}</p>
+                  <p className="text-xs text-slate-400 mt-1">{src.desc}</p>
+                </div>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+              </a>
+            ))}
+          </div>
+        </section>
+
+        {/* ===== FOOTER ===== */}
+        <footer className="pt-8 border-t border-white/10 flex items-center justify-between gap-4 flex-wrap text-xs text-slate-400">
+          <p>
+            <strong className="text-slate-200">GloryGraphic TV</strong> — Agrégateur sportif connecté à TheSportsDB API.
+          </p>
+          <button
+            type="button"
+            onClick={handleShareLink}
+            className="flex items-center gap-1.5 text-slate-300 hover:text-cyan-300 transition-colors"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            Copier le lien de l’application
+          </button>
+        </footer>
+      </main>
+
+      {/* ===== MODALS & TOASTS ===== */}
+      <PlayerModal target={playerTarget} onClose={() => setPlayerTarget(null)} />
+
+      <NotificationsModal
+        open={notifModalOpen}
+        onClose={() => setNotifModalOpen(false)}
+        permissionStatus={permissionStatus}
+        onRequestPermission={handleRequestPermission}
+        programs={upcomingPrograms}
+        subscribedIds={subscribedIds}
+        onToggleSubscribe={toggleSubscription}
+        history={notifHistory}
+        onSimulateAlert={() =>
+          fireKickoffAlert(
+            'Alerte test — Real Madrid vs Manchester City',
+            'Coup d’envoi simulé sur Canal+ Sport 1.'
+          )
+        }
+        nowMs={nowMs}
+      />
+
+      <PreferencesModal
+        open={prefModalOpen}
+        onClose={() => setPrefModalOpen(false)}
+        availableSports={availableSports}
+        availableTeams={availableTeams}
+        favoriteSports={favoriteSports}
+        favoriteTeams={favoriteTeams}
+        onToggleSport={(sport) =>
+          setFavoriteSports((prev) => {
+            const next = new Set(prev);
+            if (next.has(sport)) next.delete(sport);
+            else next.add(sport);
+            return next;
+          })
+        }
+        onToggleTeam={(team) =>
+          setFavoriteTeams((prev) => {
+            const next = new Set(prev);
+            if (next.has(team)) next.delete(team);
+            else next.add(team);
+            return next;
+          })
+        }
+        onResetSports={() => setFavoriteSports(new Set())}
+        onResetTeams={() => setFavoriteTeams(new Set())}
+      />
+
+      {/* Toast stack */}
+      <div
+        aria-live="polite"
+        className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2.5 w-[340px] max-w-[92vw]"
+      >
+        {toasts.map((t) => (
+          <div
+            key={t.id}
+            className={`px-4 py-3 rounded-xl border shadow-xl bg-[#111722]/95 backdrop-blur-md text-xs ${
+              t.tone === 'success'
+                ? 'border-emerald-500/40 text-emerald-100'
+                : t.tone === 'warning'
+                  ? 'border-amber-500/40 text-amber-100'
+                  : t.tone === 'error'
+                    ? 'border-rose-500/40 text-rose-100'
+                    : 'border-cyan-500/40 text-slate-100'
+            }`}
+          >
+            <p className="font-bold">{t.title}</p>
+            <p className="text-slate-300 mt-0.5">{t.message}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}

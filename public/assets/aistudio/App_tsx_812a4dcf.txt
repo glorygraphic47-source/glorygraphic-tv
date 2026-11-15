@@ -1,0 +1,33 @@
+
+} from '@/src/data/tvData';
+import { fetchSportsDbMatches } from '@/src/services/sportsApi';
+import { PlayerModal } from '@/src/components/PlayerModal';
+import { FamelackSection } from '@/src/components/FamelackSection';
+import { NotificationsModal } from '@/src/components/NotificationsModal';
+import { PreferencesModal } from '@/src/components/PreferencesModal';
+import type {
+            <a href="#annuaire" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              Annuaire
+            </a>
+            <a href="#famelack" className="hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0">
+              TV du monde
+            </a>
+          </nav>
+
+          <div className="flex items-center gap-2 shrink-0">
+                ['#avenir', 'À venir'],
+                ['#chaines', 'Chaînes'],
+                ['#annuaire', 'Annuaire'],
+                ['#famelack', 'TV du monde'],
+                ['#sources', 'Sources'],
+              ].map(([href, label]) => (
+                <li key={href}>
+          )}
+        </section>
+
+        {/* ===== SECTION : FAMELACK — TV EN DIRECT DU MONDE ===== */}
+        <FamelackSection />
+
+        {/* ===== SECTION 5 : SOURCES & DIFFUSEURS ===== */}
+        <section id="sources" className="space-y-4">
+          <h2 className="text-2xl sm:text-3xl font-display font-bold text-white">

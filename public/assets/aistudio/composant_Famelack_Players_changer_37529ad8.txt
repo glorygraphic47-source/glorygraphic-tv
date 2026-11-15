@@ -1,0 +1,180 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Loader2, Play, Search, Tv, MonitorPlay, MapPinOff } from 'lucide-react';
+import {
+  CATEGORY_LABELS,
+  FAMELACK_CATEGORIES,
+  fetchFamelackChannels,
+  fetchFamelackCountries,
+  flagEmoji,
+  languageLabel,
+  type FamelackCategory,
+  type FamelackChannel,
+  type FamelackCountry,
+} from '@/src/services/famelackApi';
+import { FamelackPlayerModal } from '@/src/components/FamelackPlayerModal';
+
+const PAGE = 48;
+const selectCls =
+  'min-h-11 md:min-h-10 bg-[#0A0E14] border border-white/10 rounded-lg px-3 text-base md:text-sm text-slate-200 focus:outline-none focus:border-cyan-400/60 max-md:flex-1 max-md:min-w-40';
+
+export function FamelackSection() {
+  const [countries, setCountries] = useState<FamelackCountry[]>([]);
+  const [country, setCountry] = useState('fr');
+  const [category, setCategory] = useState<FamelackCategory>('all');
+  const [query, setQuery] = useState('');
+  const [channels, setChannels] = useState<FamelackChannel[]>([]);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [visible, setVisible] = useState(PAGE);
+  const [playing, setPlaying] = useState<FamelackChannel | null>(null);
+
+  useEffect(() => {
+    fetchFamelackCountries().then(setCountries).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    setStatus('loading');
+    setVisible(PAGE);
+    fetchFamelackChannels(country, category)
+      .then((list) => {
+        if (cancelled) return;
+        setChannels(list);
+        setStatus('ready');
+      })
+      .catch(() => !cancelled && setStatus('error'));
+    return () => {
+      cancelled = true;
+    };
+  }, [country, category]);
+
+  const countryName = useMemo(() => new Map(countries.map((c) => [c.code, c.country])), [countries]);
+  const totalChannels = useMemo(() => countries.reduce((s, c) => s + c.channelCount, 0), [countries]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return channels;
+    return channels.filter((c) => c.name.toLowerCase().includes(q));
+  }, [channels, query]);
+
+  useEffect(() => setVisible(PAGE), [query]);
+
+  return (
+    <section id="famelack" className="scroll-mt-24 space-y-5">
+      <div className="flex items-end justify-between gap-4 flex-wrap">
+        <div>
+          <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
+            <Tv className="w-6 h-6 text-cyan-400" />
+            TV en direct du monde
+          </h2>
+          <p className="text-sm text-slate-400 mt-1 max-md:text-base">
+            {totalChannels > 0
+              ? `${totalChannels.toLocaleString('fr-FR')} chaînes gratuites dans ${countries.length} pays`
+              : 'Chaînes gratuites du monde entier'}
+            , données en direct de{' '}
+            <a href="https://famelack.com/tv" target="_blank" rel="noopener noreferrer" className="text-cyan-300 hover:underline">
+              Famelack
+            </a>
+            .
+          </p>
+        </div>
+      </div>
+
+      <div className="bg-[#111722] border border-white/10 rounded-xl p-4 flex items-center gap-3 flex-wrap">
+        <div className="relative max-md:w-full md:w-64">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Rechercher une chaîne…"
+            aria-label="Rechercher une chaîne Famelack"
+            className="w-full min-h-11 md:min-h-10 bg-[#0A0E14] border border-white/10 rounded-lg pl-9 pr-3 text-base md:text-sm text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/60"
+          />
+        </div>
+        <select value={country} onChange={(e) => setCountry(e.target.value)} aria-label="Pays" className={selectCls}>
+          <option value="">🌐 Tous les pays</option>
+          {countries.map((c) => (
+            <option key={c.code} value={c.code}>
+              {flagEmoji(c.code)} {c.country} ({c.channelCount})
+            </option>
+          ))}
+        </select>
+        <select
+          value={category}
+          onChange={(e) => setCategory(e.target.value as FamelackCategory)}
+          aria-label="Catégorie"
+          className={selectCls}
+        >
+          {FAMELACK_CATEGORIES.map((c) => (
+            <option key={c} value={c}>
+              {CATEGORY_LABELS[c]}
+            </option>
+          ))}
+        </select>
+        <span className="text-sm text-slate-400 md:ml-auto">
+          {status === 'ready' && `${filtered.length.toLocaleString('fr-FR')} chaîne(s)`}
+        </span>
+      </div>
+
+      {status === 'loading' ? (
+        <div className="flex items-center justify-center gap-2 py-12 text-slate-400">
+          <Loader2 className="w-5 h-5 animate-spin" /> Chargement des chaînes…
+        </div>
+      ) : status === 'error' ? (
+        <p className="py-12 text-center text-rose-300">Impossible de joindre Famelack pour le moment. Réessayez plus tard.</p>
+      ) : filtered.length === 0 ? (
+        <p className="py-12 text-center text-slate-400">Aucune chaîne ne correspond à ces filtres.</p>
+      ) : (
+        <>
+          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+            {filtered.slice(0, visible).map((ch) => (
+              <li key={ch.nanoid}>
+                <button
+                  type="button"
+                  onClick={() => setPlaying(ch)}
+                  className="group w-full text-left bg-[#111722] border border-white/10 hover:border-cyan-400/40 rounded-xl p-4 flex items-center gap-3 transition-colors min-h-11"
+                >
+                  <span className="text-2xl shrink-0" aria-hidden>
+                    {flagEmoji(ch.country)}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block font-semibold text-white truncate">{ch.name}</span>
+                    <span className="flex items-center gap-2 text-sm text-slate-400 truncate">
+                      {ch.languages.slice(0, 2).map(languageLabel).join(', ') || '—'}
+                      {ch.sources.youtube?.length ? <MonitorPlay className="w-3.5 h-3.5 text-rose-400 shrink-0" aria-label="YouTube" /> : null}
+                      {ch.isGeoBlocked ? <MapPinOff className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-label="Géo-restreinte" /> : null}
+                    </span>
+                  </span>
+                  <span className="size-10 rounded-full bg-cyan-400/10 group-hover:bg-cyan-400 group-hover:text-[#0A0E14] text-cyan-300 flex items-center justify-center shrink-0 transition-colors">
+                    <Play className="w-4 h-4" />
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {visible < filtered.length && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={() => setVisible((v) => v + PAGE * 2)}
+                className="min-h-11 px-6 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-base sm:text-sm font-semibold text-slate-200"
+              >
+                Afficher plus ({(filtered.length - visible).toLocaleString('fr-FR')} restantes)
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      <p className="text-xs text-slate-500 max-md:text-sm">
+        Données : jeu de données public Famelack (licence MIT). Les flux appartiennent à leurs diffuseurs respectifs.
+      </p>
+
+      <FamelackPlayerModal
+        channel={playing}
+        countryName={playing ? countryName.get(playing.country) : undefined}
+        onClose={() => setPlaying(null)}
+      />
+    </section>
+  );
+}

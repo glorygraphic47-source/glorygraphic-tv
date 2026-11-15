@@ -1,0 +1,133 @@
+import { useEffect, useRef, useState } from 'react';
+import Hls from 'hls.js';
+import { ExternalLink, AlertTriangle } from 'lucide-react';
+import { Modal } from '@/src/components/Modal';
+import { flagEmoji, type FamelackChannel } from '@/src/services/famelackApi';
+
+interface Props {
+  channel: FamelackChannel | null;
+  countryName?: string;
+  onClose: () => void;
+}
+
+type Source = { kind: 'hls' | 'youtube'; url: string };
+
+function sourcesOf(ch: FamelackChannel): Source[] {
+  return [
+    ...(ch.sources.streams ?? []).map((url) => ({ kind: 'hls' as const, url })),
+    ...(ch.sources.youtube ?? []).map((url) => ({ kind: 'youtube' as const, url })),
+  ];
+}
+
+export function FamelackPlayerModal({ channel, countryName, onClose }: Props) {
+  const [index, setIndex] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  const sources = channel ? sourcesOf(channel) : [];
+  const current = sources[index];
+
+  useEffect(() => {
+    setIndex(0);
+  }, [channel]);
+
+  useEffect(() => {
+    setError(null);
+    const video = videoRef.current;
+    if (!current || current.kind !== 'hls' || !video) return;
+    const url = current.url;
+    let hls: Hls | null = null;
+    const fail = () => setError('Ce flux ne répond pas ou est bloqué dans votre région.');
+
+    if (Hls.isSupported()) {
+      hls = new Hls({ enableWorker: true });
+      hls.on(Hls.Events.ERROR, (_e, data) => {
+        if (data.fatal) fail();
+      });
+      hls.loadSource(url);
+      hls.attachMedia(video);
+    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+      video.src = url;
+      video.addEventListener('error', fail, { once: true });
+    } else {
+      fail();
+    }
+    video.play().catch(() => {});
+    return () => {
+      hls?.destroy();
+      video.removeAttribute('src');
+      video.load();
+    };
+  }, [current?.url, current?.kind]);
+
+  if (!channel) return null;
+
+  return (
+    <Modal
+      open
+      onClose={onClose}
+      title={channel.name}
+      subtitle={`${flagEmoji(channel.country)} ${countryName ?? channel.country.toUpperCase()} · via Famelack`}
+      maxWidth="max-w-3xl"
+    >
+      <div className="space-y-4">
+        <div className="relative w-full aspect-video rounded-xl overflow-hidden bg-black border border-white/10">
+          {current?.kind === 'youtube' ? (
+            <iframe
+              key={current.url}
+              src={`${current.url}${current.url.includes('?') ? '&' : '?'}autoplay=1`}
+              title={`Lecteur — ${channel.name}`}
+              className="absolute inset-0 w-full h-full"
+              allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+              allowFullScreen
+            />
+          ) : (
+            <video ref={videoRef} controls playsInline autoPlay className="absolute inset-0 w-full h-full bg-black" />
+          )}
+          {error && (
+            <div className="absolute inset-x-0 bottom-0 p-3 bg-black/80 text-amber-300 text-sm flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" /> {error}
+            </div>
+          )}
+        </div>
+
+        {sources.length > 1 && (
+          <div role="group" aria-label="Choix de la source" className="flex flex-wrap gap-2">
+            {sources.map((s, i) => (
+              <button
+                key={s.url}
+                type="button"
+                onClick={() => setIndex(i)}
+                className={`min-h-11 px-4 rounded-lg text-base sm:text-sm font-semibold border ${
+                  i === index
+                    ? 'bg-cyan-400 text-[#0A0E14] border-cyan-400'
+                    : 'bg-white/5 border-white/10 text-slate-300 hover:text-white'
+                }`}
+              >
+                {s.kind === 'youtube' ? 'YouTube' : 'Flux'} {i + 1}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          {channel.isGeoBlocked ? (
+            <p className="text-sm text-amber-300">Cette chaîne peut être géo-restreinte.</p>
+          ) : (
+            <span />
+          )}
+          {current && (
+            <a
+              href={current.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center justify-center gap-2 min-h-11 px-4 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-base sm:text-sm font-semibold text-slate-200"
+            >
+              <ExternalLink className="w-4 h-4" /> Ouvrir le flux
+            </a>
+          )}
+        </div>
+      </div>
+    </Modal>
+  );
+}
