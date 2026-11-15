@@ -350,10 +350,11 @@ export default function App() {
       // --- AGENT 4 : Rapprochement canonique & Élimination des doublons ---
       const canonicalRegistry = new Map<string, CollectedMatch>();
       const rawAllMatches = [
-        ...rawCollectorData.liveMatches,
-        ...rawCollectorData.upcomingMatches,
-        ...rawCollectorData.recentMatches,
-      ];
+  ...INGESTED_REALTIME_FIXTURES,
+  ...rawCollectorData.liveMatches,
+  ...rawCollectorData.upcomingMatches,
+  ...rawCollectorData.recentMatches,
+];
 
       rawAllMatches.forEach((match) => {
         const canonicalKey = computeCanonicalMatchKey(
