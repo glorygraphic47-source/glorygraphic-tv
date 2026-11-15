@@ -209,16 +209,195 @@ async function fetchEspnFeed(feed: (typeof ESPN_FEEDS)[number]): Promise<Collect
   return list;
 }
 
-export default async function handler(_req: IncomingMessage, res: ServerResponse) {
+interface DomInspectionResult {
+  source: 'fctv33' | 'crifty';
+  url: string;
+  ok: boolean;
+  httpStatus: number | null;
+  contentType: string;
+  serverHeader: string;
+  cfRayHeader: string;
+  cloudflareDetected: boolean;
+  htmlLength: number;
+  hasNuxtState: boolean;
+  hasNextData: boolean;
+  clientOnlyPlaceholders: number;
+  obfuscatedClassesSample: string[];
+  linksSample: string[];
+  semanticSelectorCounts: Record<string, number>;
+  selectorCompatibilityVerdict: string;
+  firstBodyNode: string;
+  rawResponseText: string;
+  rawHeadSnippet: string;
+  rawBodySnippet: string;
+  bodyTextSnippet: string;
+  nuxtDataPreview: string;
+  error?: string;
+}
+
+async function inspectSiteDom(
+  source: 'fctv33' | 'crifty',
+  url: string
+): Promise<DomInspectionResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
+
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+    const html = await res.text();
+    const contentType = res.headers.get('content-type') || '';
+    const serverHeader = res.headers.get('server') || '';
+    const cfRayHeader = res.headers.get('cf-ray') || '';
+    const cloudflareDetected =
+      /just a moment|cf-browser-verification|challenge-platform|__cf_chl_|attention required/i.test(html) ||
+      (/cloudflare/i.test(serverHeader) && (res.status === 403 || res.status === 503));
+
+    const classMatches = Array.from(html.matchAll(/class="([^"]{2,80})"/g)).map((m) => m[1]);
+    const uniqueClasses = Array.from(new Set(classMatches)).slice(0, 20);
+
+    const linkMatches = Array.from(html.matchAll(/href="([^"]+)"/g))
+      .map((m) => m[1])
+      .filter((h) => !h.startsWith('/_nuxt') && !/\.(css|png|ico|svg|xml|webmanifest)(\?|$)/i.test(h));
+    const linksSample = Array.from(new Set(linkMatches)).slice(0, 15);
+
+    const bodyMatch = html.match(/<body[^>]*>([\s\S]*)/i);
+    const bodyHtml = bodyMatch ? bodyMatch[1] : html;
+    const cleanDomHtml = bodyHtml
+      .replace(/<svg[\s\S]*?<\/svg>/gi, '<svg>[...]</svg>')
+      .replace(/<script[\s\S]*?<\/script>/gi, '');
+    const firstNonSvgMatch = cleanDomHtml
+      .replace(/^\s*(?:<svg>\[...\]<\/svg>\s*)*/i, '')
+      .match(/<[a-zA-Z0-9-]+[^>]*>[\s\S]{0,260}/);
+    const firstRawBodyMatch = bodyHtml.trim().match(/<[a-zA-Z0-9-]+[^>]*>[\s\S]{0,260}/);
+    const firstBodyNode = (firstNonSvgMatch?.[0] || firstRawBodyMatch?.[0] || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const bodyTextSnippet = bodyHtml
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 800);
+
+    const nuxtIdx = html.indexOf('window.__NUXT__');
+    const nuxtDataPreview =
+      nuxtIdx >= 0
+        ? html.slice(nuxtIdx, nuxtIdx + 600).replace(/\s+/g, ' ')
+        : '';
+
+    const countPattern = (re: RegExp) => (html.match(re) || []).length;
+    const semanticSelectorCounts: Record<string, number> = {
+      'class*="match"': countPattern(/class="[^"]*match[^"]*"/gi),
+      'class*="event"': countPattern(/class="[^"]*event[^"]*"/gi),
+      'class*="fixture"': countPattern(/class="[^"]*fixture[^"]*"/gi),
+      'class*="league"': countPattern(/class="[^"]*league[^"]*"/gi),
+      'class*="score"': countPattern(/class="[^"]*score[^"]*"/gi),
+      'data-match': countPattern(/data-match/gi),
+      'a[href*="/match"]': countPattern(/href="[^"]*\/match/gi),
+      'a[href*="/live"]': countPattern(/href="[^"]*\/live/gi),
+      '<table / <tr': countPattern(/<tr[\s>]/gi),
+    };
+
+    const clientOnlyPlaceholders = countPattern(/client-only-placeholder/gi);
+    const semanticMatchTotal =
+      semanticSelectorCounts['class*="match"'] +
+      semanticSelectorCounts['class*="event"'] +
+      semanticSelectorCounts['class*="fixture"'] +
+      semanticSelectorCounts['data-match'] +
+      semanticSelectorCounts['<table / <tr'];
+
+    const selectorCompatibilityVerdict =
+      semanticMatchTotal > 0
+        ? `Sélecteurs sémantiques détectés (${semanticMatchTotal} nœuds).`
+        : `INCOMPATIBLE AVEC LE SCRAPING DOM STATIQUE : classes CSS obfusquées (${uniqueClasses.slice(0, 3).join(', ')}), ${clientOnlyPlaceholders} placeholders client-only, rendu match chargé côté client après hydratation Nuxt.`;
+
+    return {
+      source,
+      url,
+      ok: res.ok,
+      httpStatus: res.status,
+      contentType,
+      serverHeader,
+      cfRayHeader,
+      cloudflareDetected,
+      htmlLength: html.length,
+      hasNuxtState: /window\.__NUXT__|data-n-head-ssr/i.test(html),
+      hasNextData: /__NEXT_DATA__/i.test(html),
+      clientOnlyPlaceholders,
+      obfuscatedClassesSample: uniqueClasses,
+      linksSample,
+      semanticSelectorCounts,
+      selectorCompatibilityVerdict,
+      firstBodyNode,
+      rawResponseText: html.slice(0, 100000),
+      rawHeadSnippet: html.slice(0, 500).replace(/\s+/g, ' '),
+      rawBodySnippet: cleanDomHtml.slice(0, 3500).replace(/\s+/g, ' '),
+      bodyTextSnippet,
+      nuxtDataPreview,
+    };
+  } catch (err) {
+    return {
+      source,
+      url,
+      ok: false,
+      httpStatus: null,
+      contentType: '',
+      serverHeader: '',
+      cfRayHeader: '',
+      cloudflareDetected: false,
+      htmlLength: 0,
+      hasNuxtState: false,
+      hasNextData: false,
+      clientOnlyPlaceholders: 0,
+      obfuscatedClassesSample: [],
+      linksSample: [],
+      semanticSelectorCounts: {},
+      selectorCompatibilityVerdict: 'Domaine inaccessible en direct — utilisation des flux JSON structurés.',
+      firstBodyNode: '',
+      rawResponseText: '',
+      rawHeadSnippet: '',
+      rawBodySnippet: '',
+      bodyTextSnippet: '',
+      nuxtDataPreview: '',
+      error: err instanceof Error ? err.message : 'Erreur réseau inspection DOM',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader('Cache-Control', 's-maxage=30, stale-while-revalidate=60');
+
+  const urlObj = new URL(req.url || '/', 'http://localhost');
+  const debugMode = urlObj.searchParams.get('debug') === '1';
+  res.setHeader(
+    'Cache-Control',
+    debugMode ? 'no-store, no-cache, must-revalidate' : 's-maxage=30, stale-while-revalidate=60'
+  );
 
   const today = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const tasks = [
     fetchFotMobToday(today),
     ...ESPN_FEEDS.map((f) => fetchEspnFeed(f)),
   ];
+
+  const domTasks = debugMode
+    ? Promise.all([
+        inspectSiteDom('fctv33', 'https://www.fctv33go.monster/fr'),
+        inspectSiteDom('crifty', 'https://crifty.tv/'),
+      ])
+    : null;
 
   const settled = await Promise.allSettled(tasks);
   let onlineFeedsCount = 0;
@@ -267,6 +446,30 @@ export default async function handler(_req: IncomingMessage, res: ServerResponse
   upcomingMatches.sort((a, b) => a.startTimeMs - b.startTimeMs);
   recentMatches.sort((a, b) => b.startTimeMs - a.startTimeMs);
 
+  let debugInspection:
+    | {
+        inspectedAt: number;
+        feedStatuses: Array<{ feed: string; status: string; count: number; error?: string }>;
+        domSites: DomInspectionResult[];
+      }
+    | undefined;
+
+  if (debugMode && domTasks) {
+    const domSites = await domTasks;
+    const feedNames = ['FotMob (FCTV33)', ...ESPN_FEEDS.map((f) => `${f.sourceLabel} (${f.fallbackLeague})`)];
+    const feedStatuses = settled.map((r, idx) => ({
+      feed: feedNames[idx] || `Feed ${idx}`,
+      status: r.status,
+      count: r.status === 'fulfilled' ? r.value.length : 0,
+      error: r.status === 'rejected' ? (r.reason instanceof Error ? r.reason.message : String(r.reason)) : undefined,
+    }));
+    debugInspection = {
+      inspectedAt: Date.now(),
+      feedStatuses,
+      domSites,
+    };
+  }
+
   res.statusCode = 200;
   res.end(
     JSON.stringify({
@@ -275,6 +478,7 @@ export default async function handler(_req: IncomingMessage, res: ServerResponse
       recentMatches,
       collectedAt: Date.now(),
       onlineFeedsCount,
+      ...(debugInspection ? { debugInspection } : {}),
     })
   );
 }

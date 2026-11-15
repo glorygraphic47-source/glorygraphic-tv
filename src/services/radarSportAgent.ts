@@ -17,16 +17,80 @@ export interface RadarSportResult {
   checkedAt: number;
 }
 
+interface RadarSiteProbe {
+  source: string;
+  url: string;
+  httpStatus: number | null;
+  mimeType: string;
+  serverHeader: string;
+  cfRayHeader: string;
+  cloudflareDetected: boolean;
+  firstBodyNode: string;
+  error?: string;
+}
+
+const radarLoggedOnce: Record<'fctv33' | 'crifty', boolean> = {
+  fctv33: false,
+  crifty: false,
+};
+
+function parseFirstBodyNodeClient(rawHtml: string): string {
+  if (!rawHtml || typeof DOMParser === 'undefined') return '';
+  try {
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    const firstEl = doc.body?.firstElementChild;
+    return firstEl
+      ? firstEl.outerHTML.replace(/\s+/g, ' ').trim().slice(0, 260)
+      : (doc.body?.textContent || '').trim().slice(0, 200);
+  } catch {
+    return '';
+  }
+}
+
 async function fetchRadarSource(
   source: 'fctv33' | 'crifty',
   signal?: AbortSignal
 ): Promise<CollectedMatch[]> {
-  const res = await fetch(`/api/radar-sport?source=${source}`, {
+  const forceDebug =
+    typeof window !== 'undefined' && window.localStorage.getItem('ggtv_debug_radar') === '1';
+  const includeProbe = !radarLoggedOnce[source] || forceDebug;
+  const endpoint = includeProbe
+    ? `/api/radar-sport?source=${source}&debug=1`
+    : `/api/radar-sport?source=${source}`;
+
+  const res = await fetch(endpoint, {
     cache: 'no-store',
     signal,
   });
-  if (!res.ok) throw new Error(`Radar ${source} HTTP ${res.status}`);
-  const data = (await res.json()) as { liveMatches?: CollectedMatch[] };
+
+  const mimeType = res.headers.get('content-type') || 'inconnu';
+  const rawText = await res.text();
+  const isHtmlOrChallenge = /html/i.test(mimeType) || rawText.trimStart().startsWith('<');
+
+  if (!res.ok || isHtmlOrChallenge) {
+    const firstNode = parseFirstBodyNodeClient(rawText);
+    const cfDetected = /just a moment|cloudflare|cf-browser-verification|__cf_chl_/i.test(rawText);
+    console.info(
+      `[radarSportAgent][${source.toUpperCase()}] Réponse anormale/HTML | HTTP=${res.status} | MIME="${mimeType}" | Cloudflare=${cfDetected ? 'OUI' : 'NON'} | Premier nœud <body>:`,
+      firstNode || rawText.slice(0, 240)
+    );
+    throw new Error(`Radar ${source} HTTP ${res.status}`);
+  }
+
+  const data = JSON.parse(rawText) as {
+    liveMatches?: CollectedMatch[];
+    siteProbe?: RadarSiteProbe;
+  };
+
+  if (includeProbe) {
+    radarLoggedOnce[source] = true;
+    const probe = data.siteProbe;
+    console.info(
+      `[radarSportAgent][${source.toUpperCase()}] API MIME="${mimeType}" | Matchs=${Array.isArray(data.liveMatches) ? data.liveMatches.length : 0} | Site direct HTTP=${probe?.httpStatus ?? 'ERR'} | Site MIME="${probe?.mimeType || 'inconnu'}" | Cloudflare=${probe?.cloudflareDetected ? `OUI (cf-ray=${probe.cfRayHeader || '—'})` : 'NON'} | Premier nœud <body>:`,
+      probe?.firstBodyNode || probe?.error || '(aucun nœud body)'
+    );
+  }
+
   return Array.isArray(data.liveMatches) ? data.liveMatches : [];
 }
 

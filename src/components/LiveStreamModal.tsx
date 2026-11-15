@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
-import { AlertTriangle, Expand, ExternalLink, Loader2, RefreshCw, Tv } from 'lucide-react';
+import { AlertTriangle, Expand, ExternalLink, Loader2, RefreshCw, Tv, Volume2 } from 'lucide-react';
 import { Modal } from '@/src/components/Modal';
 import { flagEmoji, type FamelackChannel } from '@/src/services/famelackApi';
 import { resolveHuhuStream } from '@/src/services/huhuApi';
@@ -38,6 +38,7 @@ export function LiveStreamModal({
   const [streamError, setStreamError] = useState<string | null>(null);
   const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
   const [resolvingHuhu, setResolvingHuhu] = useState(false);
+  const [autoMuted, setAutoMuted] = useState(false);
   const [lockedMatchChannel, setLockedMatchChannel] = useState<FamelackChannel | null>(null);
   const [resolvedHuhu, setResolvedHuhu] = useState<{
     nanoid: string;
@@ -77,6 +78,7 @@ export function LiveStreamModal({
       setLockedMatchChannel(null);
       setAutoSwitchNotice(null);
       setStreamError(null);
+      setAutoMuted(false);
     }
   }, [channel, match]);
 
@@ -101,20 +103,42 @@ export function LiveStreamModal({
 
   const sources = useMemo<PlayableSource[]>(() => {
     if (!activeChannel) return [];
-    const list: PlayableSource[] = [
-      ...(activeChannel.sources.streams ?? []).map((url, idx) => ({
-        kind: 'hls' as const,
-        url,
-        openUrl: url,
-        label: `Flux HLS ${idx + 1}`,
-      })),
-      ...(activeChannel.sources.youtube ?? []).map((url, idx) => ({
-        kind: 'youtube' as const,
+    const list: PlayableSource[] = [];
+
+    (activeChannel.sources.streams ?? []).forEach((url, idx) => {
+      const proxied = `/api/hls-proxy?url=${encodeURIComponent(url)}`;
+      if (url.startsWith('http://')) {
+        // Avoid Mixed Content blocking on HTTPS by going directly through our proxy
+        list.push({
+          kind: 'hls',
+          url: proxied,
+          openUrl: url,
+          label: `Flux Direct ${idx + 1}`,
+        });
+      } else {
+        list.push({
+          kind: 'hls',
+          url,
+          openUrl: url,
+          label: `Flux HLS ${idx + 1}`,
+        });
+        list.push({
+          kind: 'hls',
+          url: proxied,
+          openUrl: url,
+          label: `Flux Relais ${idx + 1}`,
+        });
+      }
+    });
+
+    (activeChannel.sources.youtube ?? []).forEach((url, idx) => {
+      list.push({
+        kind: 'youtube',
         url,
         openUrl: url,
         label: `YouTube ${idx + 1}`,
-      })),
-    ];
+      });
+    });
 
     if (resolvedHuhu && resolvedHuhu.nanoid === activeChannel.nanoid) {
       list.unshift({
@@ -131,7 +155,7 @@ export function LiveStreamModal({
     (fallbackMessage: string) => {
       if (isAutoSwitchingRef.current) return;
 
-      // 1. Try next embedded source on the same channel first
+      // 1. Try next embedded / relay source on the same channel first
       if (sourceIndex + 1 < sources.length) {
         setSourceIndex((i) => i + 1);
         return;
@@ -178,12 +202,17 @@ export function LiveStreamModal({
     ]
   );
 
+  // Store failover handler in a ref so effects NEVER re-run or cancel when sources/channelHealth update!
+  const triggerAutoFailoverRef = useRef(triggerAutoFailover);
+  triggerAutoFailoverRef.current = triggerAutoFailover;
+
   // Reset source index when active channel changes
   useEffect(() => {
     isAutoSwitchingRef.current = false;
     isPlayingRef.current = false;
     setSourceIndex(0);
     setStreamError(null);
+    setAutoMuted(false);
   }, [activeChannel?.nanoid, match?.id]);
 
   useEffect(() => {
@@ -192,7 +221,7 @@ export function LiveStreamModal({
     return () => window.clearTimeout(t);
   }, [autoSwitchNotice]);
 
-  // Resolve Huhu.to play URL dynamically when selected
+  // Resolve Huhu.to play URL dynamically ONLY when activeChannel changes (no triggerAutoFailover dependency loop!)
   useEffect(() => {
     let cancelled = false;
     setResolvedHuhu(null);
@@ -217,7 +246,7 @@ export function LiveStreamModal({
       .catch(() => {
         if (cancelled) return;
         setResolvingHuhu(false);
-        triggerAutoFailover(
+        triggerAutoFailoverRef.current(
           'Flux momentanément indisponible. Choisissez une autre chaîne ci-dessous.'
         );
       });
@@ -225,11 +254,11 @@ export function LiveStreamModal({
     return () => {
       cancelled = true;
     };
-  }, [activeChannel?.nanoid, activeChannel?.huhuPlayUrl, triggerAutoFailover]);
+  }, [activeChannel?.nanoid, activeChannel?.huhuPlayUrl]);
 
   const current = sources[sourceIndex];
 
-  // Attach HLS player with automatic fatal-error & stall failover
+  // Attach HLS player with automatic fatal-error, autoplay muted fallback & stall failover
   useEffect(() => {
     const video = videoRef.current;
     if (!current || current.kind !== 'hls' || !video) return;
@@ -238,10 +267,11 @@ export function LiveStreamModal({
     isPlayingRef.current = false;
     let hls: Hls | null = null;
     let disposed = false;
+    let mediaRecoveredOnce = false;
 
     const onFail = () => {
       if (disposed) return;
-      triggerAutoFailover(
+      triggerAutoFailoverRef.current(
         'Ce flux est indisponible ou géo-restreint. Choisissez une autre chaîne ci-dessous.'
       );
     };
@@ -253,40 +283,71 @@ export function LiveStreamModal({
 
     video.addEventListener('playing', markPlaying);
     video.addEventListener('loadeddata', markPlaying);
+    video.addEventListener('canplay', markPlaying);
 
-    // Watchdog: if stream doesn't load within 7 seconds, automatically switch to backup channel
+    // Watchdog: if stream doesn't load within 10 seconds, automatically switch to backup channel
     const stallWatchdog = window.setTimeout(() => {
       if (!disposed && !isPlayingRef.current) {
         onFail();
       }
-    }, 7000);
+    }, 10000);
+
+    const startPlayback = () => {
+      video.muted = false;
+      video.play().catch(() => {
+        if (disposed) return;
+        // Browser / Smart TV autoplay policy fallback: start muted so live stream never stays stuck
+        video.muted = true;
+        setAutoMuted(true);
+        video.play().catch(() => {});
+      });
+    };
 
     if (Hls.isSupported()) {
-      hls = new Hls({ enableWorker: true });
+      hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        manifestLoadingTimeOut: 10000,
+        fragLoadingTimeOut: 15000,
+        levelLoadingTimeOut: 10000,
+        startFragPrefetch: true,
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!disposed) startPlayback();
+      });
+      hls.on(Hls.Events.FRAG_BUFFERED, () => {
+        markPlaying();
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) onFail();
+        if (!data.fatal || disposed) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveredOnce) {
+          mediaRecoveredOnce = true;
+          hls?.recoverMediaError();
+          return;
+        }
+        onFail();
       });
       hls.loadSource(current.url);
       hls.attachMedia(video);
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = current.url;
       video.addEventListener('error', onFail, { once: true });
+      startPlayback();
     } else {
       onFail();
     }
-
-    video.play().catch(() => {});
 
     return () => {
       disposed = true;
       window.clearTimeout(stallWatchdog);
       video.removeEventListener('playing', markPlaying);
       video.removeEventListener('loadeddata', markPlaying);
+      video.removeEventListener('canplay', markPlaying);
       hls?.destroy();
       video.removeAttribute('src');
       video.load();
     };
-  }, [current?.url, current?.kind, triggerAutoFailover]);
+  }, [current?.url, current?.kind]);
 
   if (!channel && !match) return null;
 
@@ -349,6 +410,23 @@ export function LiveStreamModal({
                 Choisissez une chaîne sportive ci-dessous ou ouvrez l’un des portails partenaires.
               </p>
             </div>
+          )}
+
+          {autoMuted && current?.kind === 'hls' && !resolvingHuhu && (
+            <button
+              type="button"
+              onClick={() => {
+                if (videoRef.current) {
+                  videoRef.current.muted = false;
+                  void videoRef.current.play().catch(() => {});
+                }
+                setAutoMuted(false);
+              }}
+              className="absolute top-3 right-3 px-3 py-1.5 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold shadow-lg inline-flex items-center gap-1.5 transition-colors z-10"
+            >
+              <Volume2 className="w-3.5 h-3.5" />
+              Activer le son
+            </button>
           )}
 
           {autoSwitchNotice && !streamError && (

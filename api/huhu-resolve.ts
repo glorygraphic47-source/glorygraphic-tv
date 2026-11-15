@@ -3,6 +3,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
 
   try {
     const urlObj = new URL(req.url || '/', 'http://localhost');
@@ -16,7 +20,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     const upstream = await fetch(
       `https://huhu.to/live/resolve?url=${encodeURIComponent(playUrl)}`,
-      { headers: { 'User-Agent': 'Mozilla/5.0' } }
+      {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        cache: 'no-store',
+        signal: controller.signal,
+      }
     );
 
     if (!upstream.ok) {
@@ -56,5 +64,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         error: err instanceof Error ? err.message : 'Erreur de résolution du flux',
       })
     );
+  } finally {
+    clearTimeout(timer);
   }
 }

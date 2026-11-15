@@ -49,12 +49,22 @@ function rewritePlaylist(text: string, baseUrl: string): string {
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
     res.end();
     return;
   }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+  req.on('close', () => {
+    controller.abort();
+    reader?.cancel().catch(() => {});
+  });
 
   try {
     const reqUrl = new URL(req.url || '/', 'http://localhost');
@@ -73,8 +83,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     const upstream = await fetch(target, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        Accept: '*/*',
+      },
       redirect: 'follow',
+      signal: controller.signal,
     });
 
     if (!upstream.ok) {
@@ -94,7 +108,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         const rewritten = rewritePlaylist(text, finalUrl);
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-cache');
+        res.setHeader('Cache-Control', 'no-store, no-cache');
         res.end(rewritten);
         return;
       }
@@ -104,13 +118,33 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    const buf = Buffer.from(await upstream.arrayBuffer());
     res.statusCode = 200;
     res.setHeader('Content-Type', contentType || 'video/mp2t');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.end(buf);
+    res.setHeader('Cache-Control', 'no-store, no-cache');
+
+    if (upstream.body) {
+      reader = upstream.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0 && !res.writableEnded) {
+          res.write(Buffer.from(value));
+        }
+      }
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (!res.writableEnded) res.end(buf);
   } catch (err) {
-    res.statusCode = 502;
-    res.end(err instanceof Error ? err.message : 'Erreur proxy HLS');
+    if (!res.headersSent) {
+      res.statusCode = 502;
+      res.end(err instanceof Error ? err.message : 'Erreur proxy HLS');
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    clearTimeout(timer);
   }
 }

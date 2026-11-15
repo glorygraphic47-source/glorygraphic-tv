@@ -218,6 +218,51 @@ async function fetchCriftyLive(): Promise<CollectedMatch[]> {
   return list;
 }
 
+async function probeRadarSiteDom(targetSource: string) {
+  if (targetSource !== 'fctv33' && targetSource !== 'crifty') return undefined;
+  const targetUrl =
+    targetSource === 'fctv33' ? 'https://www.fctv33go.monster/fr' : 'https://crifty.tv/';
+  try {
+    const r = await fetchWithTimeout(targetUrl, 1750);
+    const html = await r.text();
+    const mimeType = r.headers.get('content-type') || '';
+    const serverHeader = r.headers.get('server') || '';
+    const cfRayHeader = r.headers.get('cf-ray') || '';
+    const cloudflareDetected =
+      /just a moment|cf-browser-verification|challenge-platform|__cf_chl_|attention required/i.test(html) ||
+      (/cloudflare/i.test(serverHeader) && (r.status === 403 || r.status === 503));
+    const bodyMatch = html.match(/<body[^>]*>([\s\S]*)/i);
+    const bodyInner = (bodyMatch ? bodyMatch[1] : html)
+      .replace(/<svg[\s\S]*?<\/svg>/gi, '<svg>[...]</svg>')
+      .replace(/<script[\s\S]*?<\/script>/gi, '');
+    const firstNodeMatch = bodyInner
+      .replace(/^\s*(?:<svg>\[...\]<\/svg>\s*)*/i, '')
+      .match(/<[a-zA-Z0-9-]+[^>]*>[\s\S]{0,240}/);
+    return {
+      source: targetSource,
+      url: targetUrl,
+      httpStatus: r.status,
+      mimeType,
+      serverHeader,
+      cfRayHeader,
+      cloudflareDetected,
+      firstBodyNode: (firstNodeMatch?.[0] || '').replace(/\s+/g, ' ').trim(),
+    };
+  } catch (err) {
+    return {
+      source: targetSource,
+      url: targetUrl,
+      httpStatus: null,
+      mimeType: '',
+      serverHeader: '',
+      cfRayHeader: '',
+      cloudflareDetected: false,
+      firstBodyNode: '',
+      error: err instanceof Error ? err.message : 'Erreur réseau',
+    };
+  }
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -225,12 +270,16 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
   const urlObj = new URL(req.url || '/', 'http://localhost');
   const source = urlObj.searchParams.get('source') || 'all';
+  const debug = urlObj.searchParams.get('debug') === '1';
 
   const tasks: Array<Promise<CollectedMatch[]>> = [];
   if (source === 'fctv33' || source === 'all') tasks.push(fetchFctv33Live());
   if (source === 'crifty' || source === 'all') tasks.push(fetchCriftyLive());
 
-  const settled = await Promise.allSettled(tasks);
+  const [settled, siteProbe] = await Promise.all([
+    Promise.allSettled(tasks),
+    debug ? probeRadarSiteDom(source) : Promise.resolve(undefined),
+  ]);
   const liveMatches: CollectedMatch[] = [];
   for (const r of settled) {
     if (r.status === 'fulfilled') liveMatches.push(...r.value);
@@ -242,6 +291,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       source,
       liveMatches,
       checkedAt: Date.now(),
+      ...(siteProbe ? { siteProbe } : {}),
     })
   );
 }
