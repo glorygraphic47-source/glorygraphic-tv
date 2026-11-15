@@ -29,6 +29,8 @@ import {
 import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgent';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
 import { NotificationsModal } from '@/src/components/NotificationsModal';
+import { OfflineIndicator } from '@/src/components/OfflineIndicator';
+import { PWAInstallButton } from '@/src/components/PWAInstallButton';
 import type { CollectedMatch, NotificationHistoryItem, ToastMessage } from '@/src/types/tv';
 
 const PAGE_SIZE = 30;
@@ -293,9 +295,16 @@ export default function App() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <a
             href="#top"
-            className="text-xl font-display font-extrabold tracking-wide text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 rounded"
+            className="flex items-center gap-2.5 text-xl font-display font-extrabold tracking-wide text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 rounded"
           >
-            Glory<span className="text-cyan-400">Graphic</span> TV
+            <img
+              src="/pwa-192x192.png"
+              alt="Logo GloryGraphic TV"
+              className="w-9 h-9 rounded-lg object-cover bg-white shrink-0 border border-white/15"
+            />
+            <span>
+              Glory<span className="text-cyan-400">Graphic</span> TV
+            </span>
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
@@ -313,15 +322,19 @@ export default function App() {
             </a>
           </nav>
 
-          <button
-            type="button"
-            onClick={() => void runAgent(true)}
-            disabled={agentStatus === 'scanning'}
-            className="flex items-center gap-2 min-h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${agentStatus === 'scanning' ? 'animate-spin' : ''}`} />
-            {agentStatus === 'scanning' ? 'Collecte…' : 'Actualiser l’agent'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
+            <button
+              type="button"
+              onClick={() => void runAgent(true)}
+              disabled={agentStatus === 'scanning'}
+              className="flex items-center gap-2 min-h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${agentStatus === 'scanning' ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">{agentStatus === 'scanning' ? 'Collecte…' : 'Actualiser l’agent'}</span>
+              <span className="sm:hidden">{agentStatus === 'scanning' ? '…' : 'Actualiser'}</span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -842,6 +855,7 @@ export default function App() {
           </div>
         ))}
       </div>
+      <OfflineIndicator />
     </div>
   );
 }
