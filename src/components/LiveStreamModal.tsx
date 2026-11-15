@@ -39,6 +39,8 @@ export function LiveStreamModal({
   const [autoSwitchNotice, setAutoSwitchNotice] = useState<string | null>(null);
   const [resolvingHuhu, setResolvingHuhu] = useState(false);
   const [autoMuted, setAutoMuted] = useState(false);
+  const [playbackBlocked, setPlaybackBlocked] = useState(false);
+  const playbackBlockedRef = useRef(false);
   const [lockedMatchChannel, setLockedMatchChannel] = useState<FamelackChannel | null>(null);
   const [resolvedHuhu, setResolvedHuhu] = useState<{
     nanoid: string;
@@ -66,13 +68,14 @@ export function LiveStreamModal({
   const matchedChannelsForMatch = useMemo(() => {
     if (!match) return [];
     const matched = getChannelsForMatch(match, fullPool, channelHealth, 12);
-    return matched.length > 0 ? matched : sportsChannels.slice(0, 10);
+    return matched;
   }, [match, fullPool, sportsChannels, channelHealth]);
 
   // Reset modal session cleanly when closed
   useEffect(() => {
     if (!channel && !match) {
       failedIdsRef.current.clear();
+      playbackBlockedRef.current = false; setPlaybackBlocked(false);
       failoverCountRef.current = 0;
       lastMatchInitIdRef.current = null;
       setLockedMatchChannel(null);
@@ -89,7 +92,7 @@ export function LiveStreamModal({
       setLockedMatchChannel(null);
       return;
     }
-    if (channel) {
+    if (channel && matchedChannelsForMatch.some(c => c.nanoid === channel.nanoid)) {
       setLockedMatchChannel(channel);
       return;
     }
@@ -99,7 +102,8 @@ export function LiveStreamModal({
     }
   }, [match?.id, channel, matchedChannelsForMatch]);
 
-  const activeChannel = channel ?? lockedMatchChannel;
+  const requestedChannel = channel ?? lockedMatchChannel;
+  const activeChannel = match && !matchedChannelsForMatch.some(c => c.nanoid === requestedChannel?.nanoid) ? null : requestedChannel;
 
   const sources = useMemo<PlayableSource[]>(() => {
     if (!activeChannel) return [];
@@ -211,6 +215,7 @@ export function LiveStreamModal({
     isAutoSwitchingRef.current = false;
     isPlayingRef.current = false;
     setSourceIndex(0);
+    setPlaybackBlocked(false); playbackBlockedRef.current = false;
     setStreamError(null);
     setAutoMuted(false);
   }, [activeChannel?.nanoid, match?.id]);
@@ -261,7 +266,7 @@ export function LiveStreamModal({
   // Attach HLS player with automatic fatal-error, autoplay muted fallback & stall failover
   useEffect(() => {
     const video = videoRef.current;
-    if (!current || current.kind !== 'hls' || !video) return;
+    if (resolvingHuhu || !current || current.kind !== 'hls' || !video) return;
 
     setStreamError(null);
     isPlayingRef.current = false;
@@ -276,21 +281,24 @@ export function LiveStreamModal({
       );
     };
 
-    const markPlaying = () => {
-      isPlayingRef.current = true;
-      failoverCountRef.current = 0;
-    };
-
-    video.addEventListener('playing', markPlaying);
-    video.addEventListener('loadeddata', markPlaying);
-    video.addEventListener('canplay', markPlaying);
-
-    // Watchdog: if stream doesn't load within 10 seconds, automatically switch to backup channel
-    const stallWatchdog = window.setTimeout(() => {
-      if (!disposed && !isPlayingRef.current) {
-        onFail();
+    let lastProgressAt = performance.now();
+    let previousTime = video.currentTime;
+    let failed = false;
+    const originalFail = onFail;
+    const failOnce = () => { if (!failed) {failed = true; originalFail();} };
+    const markProgress = () => {
+      if (Math.abs(video.currentTime - previousTime) > 0.05) {
+        previousTime = video.currentTime; lastProgressAt = performance.now(); isPlayingRef.current = true;
       }
-    }, 10000);
+    };
+    const ended = () => failOnce();
+    video.addEventListener('timeupdate', markProgress);
+    video.addEventListener('ended', ended);
+    const stallWatchdog = window.setInterval(() => {
+      if (disposed || playbackBlockedRef.current || document.hidden) {lastProgressAt = performance.now();return;}
+      if (video.paused && isPlayingRef.current) {lastProgressAt = performance.now();return;}
+      if (performance.now() - lastProgressAt > 20_000) failOnce();
+    }, 2000);
 
     const startPlayback = () => {
       video.muted = false;
@@ -299,7 +307,7 @@ export function LiveStreamModal({
         // Browser / Smart TV autoplay policy fallback: start muted so live stream never stays stuck
         video.muted = true;
         setAutoMuted(true);
-        video.play().catch(() => {});
+        video.play().catch(() => {if(!disposed) {playbackBlockedRef.current = true;setPlaybackBlocked(true);}});
       });
     };
 
@@ -310,14 +318,16 @@ export function LiveStreamModal({
         manifestLoadingTimeOut: 10000,
         fragLoadingTimeOut: 15000,
         levelLoadingTimeOut: 10000,
-        startFragPrefetch: true,
+        startFragPrefetch: false,
+        startLevel: 0,
+        capLevelToPlayerSize: true,
+        maxBufferLength: 20,
+        backBufferLength: 15,
       });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (!disposed) startPlayback();
       });
-      hls.on(Hls.Events.FRAG_BUFFERED, () => {
-        markPlaying();
-      });
+      // Seule la progression réelle de currentTime confirme la lecture.
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (!data.fatal || disposed) return;
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !mediaRecoveredOnce) {
@@ -325,29 +335,29 @@ export function LiveStreamModal({
           hls?.recoverMediaError();
           return;
         }
-        onFail();
+        failOnce();
       });
       hls.loadSource(current.url);
       hls.attachMedia(video);
     } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
       video.src = current.url;
-      video.addEventListener('error', onFail, { once: true });
+      video.addEventListener('error', failOnce, { once: true });
       startPlayback();
     } else {
-      onFail();
+      failOnce();
     }
 
     return () => {
       disposed = true;
-      window.clearTimeout(stallWatchdog);
-      video.removeEventListener('playing', markPlaying);
-      video.removeEventListener('loadeddata', markPlaying);
-      video.removeEventListener('canplay', markPlaying);
+      window.clearInterval(stallWatchdog);
+      video.removeEventListener('timeupdate', markProgress);
+      video.removeEventListener('ended', ended);
+      video.removeEventListener('error', failOnce);
       hls?.destroy();
       video.removeAttribute('src');
       video.load();
     };
-  }, [current?.url, current?.kind]);
+  }, [current?.url, current?.kind, resolvingHuhu]);
 
   if (!channel && !match) return null;
 
@@ -407,7 +417,7 @@ export function LiveStreamModal({
                 Aucun flux direct HLS intégré sur cette sélection.
               </p>
               <p className="text-xs text-slate-400">
-                Choisissez une chaîne sportive ci-dessous ou ouvrez l’un des portails partenaires.
+                Aucune source correspondant à cette rencontre n’est confirmée. Les portails ci-dessous sont des accès généraux.
               </p>
             </div>
           )}
@@ -444,6 +454,11 @@ export function LiveStreamModal({
           )}
         </div>
 
+        {playbackBlocked && <button className="rounded-lg bg-cyan-400 text-black p-3" onClick={() => {
+          const video = videoRef.current; if (!video) return;
+          playbackBlockedRef.current = false; setPlaybackBlocked(false);
+          video.play().catch(() => {playbackBlockedRef.current = true; setPlaybackBlocked(true);});
+        }}>Démarrer la vidéo</button>}
         {/* Source switcher & fullscreen */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2 flex-wrap">
@@ -492,7 +507,7 @@ export function LiveStreamModal({
             {matchedChannelsForMatch.length > 0 && (
               <div className="space-y-2">
                 <p className="text-xs font-semibold text-slate-300">
-                  Chaînes diffusant ce match ({match.league}) :
+                  Sources associées à cette rencontre ({match.league}) :
                 </p>
                 <div className="flex flex-wrap gap-2">
                   {matchedChannelsForMatch.map((sc) => {
@@ -537,7 +552,7 @@ export function LiveStreamModal({
 
             <div className="space-y-2">
               <p className="text-xs font-semibold text-slate-300">
-                Portails externes pour ce match :
+                Portails généraux — rechercher la rencontre sur le site :
               </p>
               <div className="flex flex-wrap gap-2">
                 {STREAM_PORTALS.map((portal) => (
