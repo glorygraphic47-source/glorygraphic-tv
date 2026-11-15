@@ -3,6 +3,22 @@ import {registerSW} from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
 
+declare global {
+  interface Window {
+    __deferredPWAInstallPrompt?: Event | null;
+  }
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  window.__deferredPWAInstallPrompt = e;
+  window.dispatchEvent(new Event('pwa-prompt-ready'));
+});
+
+window.addEventListener('appinstalled', () => {
+  window.__deferredPWAInstallPrompt = null;
+});
+
 registerSW({immediate: true});
 
 createRoot(document.getElementById('root')!).render(<App />);
