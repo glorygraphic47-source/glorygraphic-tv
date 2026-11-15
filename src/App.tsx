@@ -1,3 +1,4 @@
+import { INGESTED_REALTIME_FIXTURES } from '@/src/services/realtimeSportsFeed';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
