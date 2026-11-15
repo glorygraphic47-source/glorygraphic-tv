@@ -1,5 +1,5 @@
 import type { CollectedMatch, MatchPhase } from '../../src/types/tv';
-import { sameFixture, reconcileFixtures } from '../../src/services/fixtureIdentity';
+import { sameFixture, reconcileFixtures } from '../../src/services/fixtureIdentity.js';
 type Obj = Record<string, any>;
 export interface FootballResult { liveMatches: CollectedMatch[]; upcomingMatches: CollectedMatch[]; recentMatches: CollectedMatch[]; collectedAt: number; onlineFeedsCount: number; failedFeeds: string[]; stale: boolean; }
 // JSON parsing is included in the timeout, not only receipt of headers.
