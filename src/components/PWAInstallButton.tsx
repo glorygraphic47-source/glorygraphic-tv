@@ -2,7 +2,11 @@ import React, { useState } from 'react';
 import { Download, ExternalLink, Share, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '@/src/hooks/usePWAInstall';
 
-export const PWAInstallButton: React.FC = () => {
+interface PWAInstallButtonProps {
+  onOpenSmartTVGuide?: () => void;
+}
+
+export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenSmartTVGuide }) => {
   const { isInstallable, isInstalled, isIOS, isInIframe, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
 
@@ -128,10 +132,23 @@ export const PWAInstallButton: React.FC = () => {
               </div>
             )}
 
+            {onOpenSmartTVGuide && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGuide(false);
+                  onOpenSmartTVGuide();
+                }}
+                className="mt-3 w-full min-h-10 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-cyan-300 text-xs font-semibold transition-colors"
+              >
+                Voir le guide complet Smart TV (Chrome, Silk, Samsung, LG)
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="mt-4 w-full min-h-10 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors"
+              className="mt-3 w-full min-h-10 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors"
             >
               Compris
             </button>

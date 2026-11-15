@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
+  BarChart3,
   Bell,
   BellRing,
   ExternalLink,
@@ -9,7 +11,6 @@ import {
   MonitorPlay,
   Play,
   Radio,
-  RefreshCw,
   Search,
   Trophy,
   Tv,
@@ -26,20 +27,37 @@ import {
   type FamelackChannel,
   type FamelackCountry,
 } from '@/src/services/famelackApi';
+import { fetchHuhuChannels, type HuhuGroup } from '@/src/services/huhuApi';
 import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgent';
+import { runFluidityAgent } from '@/src/services/fluidityAgent';
+import { runMatchAnalysisAgent } from '@/src/services/analysisAgent';
+import { runRadarSportAgent } from '@/src/services/radarSportAgent';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
+import { MatchAnalysisModal } from '@/src/components/MatchAnalysisModal';
 import { NotificationsModal } from '@/src/components/NotificationsModal';
 import { OfflineIndicator } from '@/src/components/OfflineIndicator';
 import { PWAInstallButton } from '@/src/components/PWAInstallButton';
-import type { CollectedMatch, NotificationHistoryItem, ToastMessage } from '@/src/types/tv';
+import { SmartTVGuidePage } from '@/src/components/SmartTVGuidePage';
+import type {
+  ChannelHealth,
+  CollectedMatch,
+  MatchAnalysis,
+  NotificationHistoryItem,
+  ToastMessage,
+} from '@/src/types/tv';
 
 const PAGE_SIZE = 30;
-const SPORT_PAGE_SIZE = 24;
+const SPORT_PAGE_SIZE = 30;
 
 export default function App() {
+  // Navigation page state (TV directory vs Smart TV install guide)
+  const [activePage, setActivePage] = useState<'home' | 'guide-tv'>(() =>
+    typeof window !== 'undefined' && window.location.hash === '#guide-tv' ? 'guide-tv' : 'home'
+  );
+
   // Global search & section visibility
   const [globalQuery, setGlobalQuery] = useState('');
-  const [activeSportTab, setActiveSportTab] = useState<'Tous' | 'Football' | 'Basketball' | 'Tennis'>('Tous');
+  const [activeSportTab, setActiveSportTab] = useState<'Tous' | 'Football' | 'Basketball' | 'Tennis' | 'Autres'>('Tous');
 
   // Famelack World TV state (Section 1)
   const [countries, setCountries] = useState<FamelackCountry[]>([]);
@@ -50,30 +68,66 @@ export default function App() {
   const [worldStatus, setWorldStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [worldVisible, setWorldVisible] = useState(PAGE_SIZE);
 
-  // World Sports TV state (Section 2 - Huhu.to style)
+  // Huhu.to + World Sports TV state (Section 2)
   const [sportsChannels, setSportsChannels] = useState<FamelackChannel[]>([]);
+  const [huhuChannels, setHuhuChannels] = useState<FamelackChannel[]>([]);
+  const [huhuGroups, setHuhuGroups] = useState<HuhuGroup[]>([]);
+  const [huhuGroupFilter, setHuhuGroupFilter] = useState('all');
+  const [huhuNextCursor, setHuhuNextCursor] = useState<number | null>(null);
+  const [huhuHasMore, setHuhuHasMore] = useState(false);
+  const [huhuLoadingMore, setHuhuLoadingMore] = useState(false);
+  const [section2Source, setSection2Source] = useState<'all' | 'huhu' | 'famelack'>('all');
   const [sportsStatus, setSportsStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [sportsCountryFilter, setSportsCountryFilter] = useState('all');
   const [sportsVisible, setSportsVisible] = useState(SPORT_PAGE_SIZE);
+  const [matchesVisible, setMatchesVisible] = useState(20);
 
   // Live Match Collector Agent state (Section 3 - FCTV33 / Crifty TV style)
   const [liveMatches, setLiveMatches] = useState<CollectedMatch[]>([]);
   const [upcomingMatches, setUpcomingMatches] = useState<CollectedMatch[]>([]);
   const [recentMatches, setRecentMatches] = useState<CollectedMatch[]>([]);
-  const [agentStatus, setAgentStatus] = useState<'scanning' | 'ready' | 'error'>('scanning');
   const [agentMeta, setAgentMeta] = useState({ collectedAt: Date.now(), onlineFeedsCount: 0 });
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Player, notifications & toasts
   const [playingChannel, setPlayingChannel] = useState<FamelackChannel | null>(null);
   const [playingMatch, setPlayingMatch] = useState<CollectedMatch | null>(null);
+  const [analyzingMatch, setAnalyzingMatch] = useState<CollectedMatch | null>(null);
   const [notifOpen, setNotifOpen] = useState(false);
   const [subscribedIds, setSubscribedIds] = useState<Set<string>>(() => new Set());
   const [notifHistory, setNotifHistory] = useState<NotificationHistoryItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  // Silent background agents state (Radar Sport 2s, Fluidity, Match Analysis, Match Collector)
+  const [radarHighlightedIds, setRadarHighlightedIds] = useState<Record<string, number>>({});
+  const [channelHealth, setChannelHealth] = useState<Record<string, ChannelHealth>>({});
+  const [sortByFluidity, setSortByFluidity] = useState(false);
+  const [matchAnalyses, setMatchAnalyses] = useState<Record<string, MatchAnalysis>>({});
+
   const triggeredAlertsRef = useRef<Set<string>>(new Set());
+  const channelHealthRef = useRef<Record<string, ChannelHealth>>({});
+  const matchAnalysesRef = useRef<Record<string, MatchAnalysis>>({});
+  const channelsPoolRef = useRef<FamelackChannel[]>([]);
+  const matchesPoolRef = useRef<CollectedMatch[]>([]);
+  const liveMatchesRef = useRef<CollectedMatch[]>([]);
+  const radarInFlightRef = useRef(false);
+  const radarBaselineReadyRef = useRef(false);
+  const initialFluidityDoneRef = useRef(false);
+  const analysisCursorRef = useRef(0);
+  const fluidityCursorRef = useRef(0);
+
+  useEffect(() => {
+    channelHealthRef.current = channelHealth;
+  }, [channelHealth]);
+
+  useEffect(() => {
+    matchAnalysesRef.current = matchAnalyses;
+  }, [matchAnalyses]);
+
+  useEffect(() => {
+    liveMatchesRef.current = liveMatches;
+  }, [liveMatches]);
 
   const pushToast = useCallback(
     (title: string, message: string, tone: ToastMessage['tone'] = 'info') => {
@@ -86,20 +140,71 @@ export default function App() {
     []
   );
 
-  // Load Famelack countries + all world sports channels once on mount
+  // Load Famelack countries + Famelack sports channels once on mount
   useEffect(() => {
     fetchFamelackCountries()
       .then(setCountries)
       .catch(() => {});
 
-    setSportsStatus('loading');
     fetchAllSportsChannels()
       .then((list) => {
         setSportsChannels(list);
-        setSportsStatus('ready');
       })
-      .catch(() => setSportsStatus('error'));
+      .catch(() => {});
   }, []);
+
+  // Load Huhu.to live channels (1,200+ initial + live group/search queries)
+  useEffect(() => {
+    let cancelled = false;
+    const q = globalQuery.trim();
+    const timer = window.setTimeout(() => {
+      setSportsStatus('loading');
+      setSportsVisible(SPORT_PAGE_SIZE);
+      fetchHuhuChannels({
+        group: huhuGroupFilter,
+        search: q.length >= 2 ? q : undefined,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          setHuhuChannels(res.channels);
+          if (res.groups.length > 0) setHuhuGroups(res.groups);
+          setHuhuNextCursor(res.nextCursor);
+          setHuhuHasMore(res.hasMore);
+          setSportsStatus('ready');
+        })
+        .catch(() => {
+          if (!cancelled) setSportsStatus('ready');
+        });
+    }, q ? 300 : 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [huhuGroupFilter, globalQuery]);
+
+  const loadMoreHuhu = async () => {
+    if (!huhuNextCursor || huhuLoadingMore) return;
+    setHuhuLoadingMore(true);
+    try {
+      const res = await fetchHuhuChannels({
+        group: huhuGroupFilter,
+        cursor: huhuNextCursor,
+      });
+      setHuhuChannels((prev) => {
+        const seen = new Set(prev.map((c) => c.nanoid));
+        const extra = res.channels.filter((c) => !seen.has(c.nanoid));
+        return [...prev, ...extra];
+      });
+      setHuhuNextCursor(res.nextCursor);
+      setHuhuHasMore(res.hasMore);
+      setSportsVisible((v) => v + SPORT_PAGE_SIZE);
+    } catch {
+      pushToast('Huhu.to', 'Impossible de charger plus de chaînes pour le moment.', 'warning');
+    } finally {
+      setHuhuLoadingMore(false);
+    }
+  };
 
   // Load channels whenever country or category changes
   useEffect(() => {
@@ -123,45 +228,206 @@ export default function App() {
     };
   }, [selectedCountry, selectedCategory]);
 
-  // Match Collector Agent runner
-  const runAgent = useCallback(
-    async (notifyUser = false) => {
-      setAgentStatus('scanning');
-      try {
-        const res = await runMatchCollectorAgent();
-        setLiveMatches(res.liveMatches);
-        setUpcomingMatches(res.upcomingMatches);
-        setRecentMatches(res.recentMatches);
-        setAgentMeta({
-          collectedAt: res.collectedAt,
-          onlineFeedsCount: res.onlineFeedsCount,
-        });
-        setAgentStatus('ready');
+  // Agent 2 (Arrière-plan) : Analyse silencieuse de fluidité en rotation continue sur les chaînes
+  const runFluidityScan = useCallback(async (pool: FamelackChannel[]) => {
+    const eligible = pool.filter(
+      (c) => Boolean(c.huhuPlayUrl) || Boolean(c.sources.streams?.[0])
+    );
+    if (eligible.length === 0) return 0;
 
-        if (notifyUser) {
-          pushToast(
-            'Agent collecteur actualisé',
-            `${res.liveMatches.length} directs et ${res.upcomingMatches.length} matchs à venir collectés.`,
-            'success'
-          );
-        }
-      } catch {
-        setAgentStatus('error');
-        if (notifyUser) {
-          pushToast('Erreur de collecte', 'Impossible de joindre les flux sportifs.', 'warning');
-        }
+    const now = Date.now();
+    const start = fluidityCursorRef.current % eligible.length;
+    const rotated = [...eligible.slice(start), ...eligible.slice(0, start)];
+    const candidates = rotated
+      .filter((c) => {
+        const prev = channelHealthRef.current[c.nanoid];
+        return !prev || now - prev.checkedAt > 25_000;
+      })
+      .slice(0, 12);
+
+    fluidityCursorRef.current = (start + 12) % eligible.length;
+    if (candidates.length === 0) return 0;
+
+    try {
+      const results = await runFluidityAgent(candidates);
+      if (results.length > 0) {
+        setChannelHealth((prev) => {
+          const next = { ...prev };
+          results.forEach((r) => {
+            next[r.id] = r;
+          });
+          return next;
+        });
       }
-    },
-    [pushToast]
-  );
+      return results.length;
+    } catch {
+      return 0;
+    }
+  }, []);
+
+  // Agent 3 (Arrière-plan) : Actualise les statistiques et analyses de chaque match en rotation
+  const runAnalysisScan = useCallback(async (matches: CollectedMatch[]) => {
+    const fmMatches = matches.filter((m) => m.id.startsWith('fm_'));
+    if (fmMatches.length === 0) return 0;
+
+    const now = Date.now();
+    // 1. Toujours prioriser les matchs en direct dont les stats doivent rester fraîches
+    const liveCandidates = fmMatches.filter((m) => {
+      if (m.phase !== 'live') return false;
+      const cached = matchAnalysesRef.current[m.id];
+      return !cached || now - cached.updatedAt > 20_000;
+    });
+
+    // 2. Compléter en rotation sur tous les matchs à venir / récents pour couvrir tout le programme
+    const otherMatches = fmMatches.filter((m) => m.phase !== 'live');
+    let otherCandidates: CollectedMatch[] = [];
+    if (otherMatches.length > 0) {
+      const start = analysisCursorRef.current % otherMatches.length;
+      const rotated = [...otherMatches.slice(start), ...otherMatches.slice(0, start)];
+      otherCandidates = rotated.filter((m) => {
+        const cached = matchAnalysesRef.current[m.id];
+        return !cached || now - cached.updatedAt > 90_000;
+      });
+      analysisCursorRef.current = (start + 6) % otherMatches.length;
+    }
+
+    const batch = [...liveCandidates, ...otherCandidates].slice(0, 10);
+    if (batch.length === 0) return 0;
+
+    try {
+      const analyses = await runMatchAnalysisAgent(batch);
+      if (analyses.length > 0) {
+        setMatchAnalyses((prev) => {
+          const next = { ...prev };
+          analyses.forEach((a) => {
+            next[a.matchId] = a;
+          });
+          return next;
+        });
+      }
+      return analyses.length;
+    } catch {
+      return 0;
+    }
+  }, []);
+
+  // Collecteur global + Analyse + Fluidité (silencieux en arrière-plan toutes les 30s)
+  const runBackgroundAgents = useCallback(async () => {
+    try {
+      const res = await runMatchCollectorAgent();
+      setLiveMatches(res.liveMatches);
+      setUpcomingMatches(res.upcomingMatches);
+      setRecentMatches(res.recentMatches);
+      setAgentMeta({
+        collectedAt: res.collectedAt,
+        onlineFeedsCount: res.onlineFeedsCount,
+      });
+
+      const combinedMatches = [...res.liveMatches, ...res.upcomingMatches, ...res.recentMatches];
+      matchesPoolRef.current = combinedMatches;
+
+      await Promise.all([
+        runFluidityScan(channelsPoolRef.current),
+        runAnalysisScan(combinedMatches),
+      ]);
+    } catch {
+      // Silencieux en arrière-plan
+    }
+  }, [runFluidityScan, runAnalysisScan]);
 
   useEffect(() => {
-    void runAgent(false);
+    void runBackgroundAgents();
+    const interval30s = window.setInterval(() => {
+      void runBackgroundAgents();
+    }, 30_000);
+    const intervalStats15s = window.setInterval(() => {
+      if (matchesPoolRef.current.length > 0) {
+        void runAnalysisScan(matchesPoolRef.current);
+      }
+      if (channelsPoolRef.current.length > 0) {
+        void runFluidityScan(channelsPoolRef.current);
+      }
+    }, 15_000);
+    return () => {
+      window.clearInterval(interval30s);
+      window.clearInterval(intervalStats15s);
+    };
+  }, [runBackgroundAgents, runAnalysisScan, runFluidityScan]);
+
+  // Agent 4 : Radar Sport en arrière-plan (FCTV33 & Crifty TV en parallèle toutes les 2 secondes)
+  useEffect(() => {
+    let disposed = false;
+
+    const tickRadar = async () => {
+      if (disposed || radarInFlightRef.current) return;
+      radarInFlightRef.current = true;
+      try {
+        const res = await runRadarSportAgent(liveMatchesRef.current);
+        if (disposed) return;
+
+        if (res.liveMatches.length > 0) {
+          liveMatchesRef.current = res.liveMatches;
+          setLiveMatches(res.liveMatches);
+          setAgentMeta((prev) => ({
+            ...prev,
+            collectedAt: Math.max(prev.collectedAt, res.checkedAt),
+          }));
+
+          if (res.newMatches.length > 0) {
+            const newIds = new Set(res.newMatches.map((m) => m.id));
+            setUpcomingMatches((prev) => prev.filter((u) => !newIds.has(u.id)));
+          }
+
+          if (radarBaselineReadyRef.current && res.changedIds.length > 0) {
+            const expireAt = Date.now() + 10_000;
+            setRadarHighlightedIds((prev) => {
+              const next: Record<string, number> = {};
+              const now = Date.now();
+              Object.entries(prev).forEach(([k, exp]) => {
+                if (exp > now) next[k] = exp;
+              });
+              res.changedIds.forEach((id) => {
+                next[id] = expireAt;
+              });
+              return next;
+            });
+
+            if (res.scoreChanges.length > 0) {
+              const sc = res.scoreChanges[0];
+              pushToast(
+                'Score en direct',
+                `${sc.match.homeTeam} ${sc.newScore} ${sc.match.awayTeam} (${sc.match.league})`,
+                'success'
+              );
+            } else if (res.newMatches.length > 0) {
+              const nm = res.newMatches[0];
+              pushToast(
+                'Nouveau match en direct',
+                `${nm.homeTeam} vs ${nm.awayTeam} vient de démarrer (${nm.league}).`,
+                'info'
+              );
+            }
+          }
+
+          radarBaselineReadyRef.current = true;
+        }
+      } catch {
+        // Silencieux en arrière-plan
+      } finally {
+        radarInFlightRef.current = false;
+      }
+    };
+
+    void tickRadar();
     const interval = window.setInterval(() => {
-      void runAgent(false);
-    }, 60_000);
-    return () => window.clearInterval(interval);
-  }, [runAgent]);
+      void tickRadar();
+    }, 2_000);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(interval);
+    };
+  }, [pushToast]);
 
   // 1-second timer for kickoff notifications
   useEffect(() => {
@@ -228,26 +494,104 @@ export default function App() {
     return Array.from(map.entries());
   }, [filteredWorldChannels, worldVisible]);
 
-  // Filtered Sports Channels (Section 2)
+  // Combined Sports & Direct Channels (Section 2: Huhu.to 1200+ + Famelack Sports)
+  const combinedSection2Channels = useMemo(() => {
+    const q = globalQuery.trim().toLowerCase();
+
+    const huhuFiltered =
+      section2Source === 'famelack'
+        ? []
+        : huhuChannels.filter((ch) => {
+            if (sportsCountryFilter !== 'all' && ch.country.toLowerCase() !== sportsCountryFilter) {
+              return false;
+            }
+            if (!q) return true;
+            return (
+              ch.name.toLowerCase().includes(q) ||
+              (ch.groupLabel ?? '').toLowerCase().includes(q)
+            );
+          });
+
+    const famelackFiltered =
+      section2Source === 'huhu' || huhuGroupFilter !== 'all'
+        ? []
+        : sportsChannels.filter((ch) => {
+            if (sportsCountryFilter !== 'all' && ch.country.toLowerCase() !== sportsCountryFilter) {
+              return false;
+            }
+            if (!q) return true;
+            const cName = (countryNameMap.get(ch.country.toLowerCase()) ?? ch.country).toLowerCase();
+            return ch.name.toLowerCase().includes(q) || cName.includes(q);
+          });
+
+    // Prioritize France Sport & sports channels at the top when viewing "all"
+    const combined = [...huhuFiltered, ...famelackFiltered];
+    const healthRank = (ch: FamelackChannel) => {
+      const h = channelHealth[ch.nanoid];
+      if (!h) return 1;
+      if (h.status === 'fluide') return 0;
+      if (h.status === 'moyen') return 2;
+      return 3;
+    };
+    const sportRank = (ch: FamelackChannel) =>
+      /sport|bein|dazn|canal|rmc|eurosport|equipe|sky/i.test(`${ch.name} ${ch.groupLabel ?? ''}`)
+        ? 0
+        : 1;
+
+    return combined.sort((a, b) => {
+      if (sortByFluidity) {
+        const diff = healthRank(a) - healthRank(b);
+        if (diff !== 0) return diff;
+      }
+      if (a.provider !== b.provider) {
+        return a.provider === 'huhu' ? -1 : 1;
+      }
+      return sportRank(a) - sportRank(b);
+    });
+  }, [
+    huhuChannels,
+    sportsChannels,
+    section2Source,
+    huhuGroupFilter,
+    sportsCountryFilter,
+    globalQuery,
+    countryNameMap,
+    sortByFluidity,
+    channelHealth,
+  ]);
+
+  // Keep live channel pool synced for Fluidity Agent & automatic channel failover
+  useEffect(() => {
+    const pool = [...combinedSection2Channels.slice(0, 30), ...filteredWorldChannels.slice(0, 12)];
+    channelsPoolRef.current = pool;
+    if (!initialFluidityDoneRef.current && pool.length > 0) {
+      initialFluidityDoneRef.current = true;
+      void runFluidityScan(pool);
+    }
+  }, [combinedSection2Channels, filteredWorldChannels, runFluidityScan]);
+
   const sportsCountries = useMemo(() => {
     const codes = new Set<string>();
     sportsChannels.forEach((ch) => codes.add(ch.country.toLowerCase()));
+    huhuChannels.forEach((ch) => {
+      if (ch.country) codes.add(ch.country.toLowerCase());
+    });
     return Array.from(codes).sort((a, b) =>
       (countryNameMap.get(a) ?? a).localeCompare(countryNameMap.get(b) ?? b, 'fr')
     );
-  }, [sportsChannels, countryNameMap]);
+  }, [sportsChannels, huhuChannels, countryNameMap]);
 
-  const filteredSportsChannels = useMemo(() => {
-    const q = globalQuery.trim().toLowerCase();
-    return sportsChannels.filter((ch) => {
-      if (sportsCountryFilter !== 'all' && ch.country.toLowerCase() !== sportsCountryFilter) {
-        return false;
-      }
-      if (!q) return true;
-      const cName = (countryNameMap.get(ch.country.toLowerCase()) ?? ch.country).toLowerCase();
-      return ch.name.toLowerCase().includes(q) || cName.includes(q);
-    });
-  }, [sportsChannels, sportsCountryFilter, globalQuery, countryNameMap]);
+  const modalSportsChannels = useMemo(() => {
+    const huhuSport = huhuChannels.filter((c) =>
+      /sport|bein|dazn|canal|rmc|eurosport|equipe|sky/i.test(`${c.name} ${c.groupLabel ?? ''}`)
+    );
+    return [...huhuSport.slice(0, 8), ...sportsChannels.slice(0, 8)];
+  }, [huhuChannels, sportsChannels]);
+
+  const allReplacementChannels = useMemo(
+    () => [...huhuChannels, ...sportsChannels, ...worldChannels],
+    [huhuChannels, sportsChannels, worldChannels]
+  );
 
   // Filtered Live & Upcoming Matches (Section 3)
   const filterMatchList = useCallback(
@@ -288,6 +632,39 @@ export default function App() {
     });
   };
 
+  useEffect(() => {
+    const onHashChange = () => {
+      if (window.location.hash === '#guide-tv') {
+        setActivePage('guide-tv');
+      } else if (activePage === 'guide-tv') {
+        setActivePage('home');
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [activePage]);
+
+  const openSmartTVGuide = useCallback(() => {
+    setActivePage('guide-tv');
+    if (window.location.hash !== '#guide-tv') {
+      window.history.pushState(null, '', '#guide-tv');
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const closeSmartTVGuide = useCallback((sectionHash?: string) => {
+    setActivePage('home');
+    if (sectionHash) {
+      window.history.pushState(null, '', sectionHash);
+      window.setTimeout(() => {
+        document.querySelector(sectionHash)?.scrollIntoView({ behavior: 'smooth' });
+      }, 40);
+    } else {
+      window.history.pushState(null, '', '#top');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, []);
+
   return (
     <div className="min-h-screen bg-[#0A0E14] text-slate-100">
       {/* ===== TOP BAR (Strict 3-Zone Contract, TV/PC/Mobile responsive) ===== */}
@@ -295,6 +672,7 @@ export default function App() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
           <a
             href="#top"
+            onClick={() => closeSmartTVGuide('#top')}
             className="flex items-center gap-2.5 text-xl font-display font-extrabold tracking-wide text-white whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 rounded"
           >
             <img
@@ -308,37 +686,79 @@ export default function App() {
           </a>
 
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-300">
-            <a href="#monde" className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0">
+            <a
+              href="#monde"
+              onClick={(e) => {
+                if (activePage === 'guide-tv') {
+                  e.preventDefault();
+                  closeSmartTVGuide('#monde');
+                }
+              }}
+              className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+            >
               TV Monde
             </a>
-            <a href="#sport-tv" className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0">
+            <a
+              href="#sport-tv"
+              onClick={(e) => {
+                if (activePage === 'guide-tv') {
+                  e.preventDefault();
+                  closeSmartTVGuide('#sport-tv');
+                }
+              }}
+              className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+            >
               Chaînes Sport
             </a>
-            <a href="#matchs" className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0">
+            <a
+              href="#matchs"
+              onClick={(e) => {
+                if (activePage === 'guide-tv') {
+                  e.preventDefault();
+                  closeSmartTVGuide('#matchs');
+                }
+              }}
+              className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+            >
               Matchs Direct
             </a>
-            <a href="#portails" className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0">
+            <a
+              href="#portails"
+              onClick={(e) => {
+                if (activePage === 'guide-tv') {
+                  e.preventDefault();
+                  closeSmartTVGuide('#portails');
+                }
+              }}
+              className="hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0"
+            >
               Sources
+            </a>
+            <a
+              href="#guide-tv"
+              onClick={(e) => {
+                e.preventDefault();
+                openSmartTVGuide();
+              }}
+              className={`hover:text-white hover:underline underline-offset-4 whitespace-nowrap shrink-0 ${
+                activePage === 'guide-tv' ? 'text-cyan-300 underline' : ''
+              }`}
+            >
+              Guide Smart TV
             </a>
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <PWAInstallButton />
-            <button
-              type="button"
-              onClick={() => void runAgent(true)}
-              disabled={agentStatus === 'scanning'}
-              className="flex items-center gap-2 min-h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${agentStatus === 'scanning' ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">{agentStatus === 'scanning' ? 'Collecte…' : 'Actualiser l’agent'}</span>
-              <span className="sm:hidden">{agentStatus === 'scanning' ? '…' : 'Actualiser'}</span>
-            </button>
+            <PWAInstallButton onOpenSmartTVGuide={openSmartTVGuide} />
           </div>
         </div>
       </header>
 
       <main id="top" className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-10 pb-20">
+        {activePage === 'guide-tv' ? (
+          <SmartTVGuidePage onBack={() => closeSmartTVGuide()} />
+        ) : (
+          <>
         {/* ===== COMPACT SEARCH & QUICK BAR (TV / PC / Mobile) ===== */}
         <section aria-label="Recherche globale" className="flex items-center justify-between gap-3 flex-wrap">
           <div className="relative flex-1 min-w-[240px]">
@@ -356,11 +776,19 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={openSmartTVGuide}
+              className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Tv className="w-4 h-4 text-cyan-400 shrink-0" />
+              Guide Smart TV
+            </button>
+            <button
+              type="button"
               onClick={() => {
                 setUnreadCount(0);
                 setNotifOpen(true);
               }}
-              className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+              className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors whitespace-nowrap shrink-0"
             >
               <Bell className="w-4 h-4 text-cyan-400" />
               Rappels {unreadCount > 0 ? `(${unreadCount})` : ''}
@@ -477,6 +905,27 @@ export default function App() {
                               {ch.isGeoBlocked ? (
                                 <MapPinOff className="w-3 h-3 text-amber-300 shrink-0" aria-label="Géo-restreinte" />
                               ) : null}
+                              {channelHealth[ch.nanoid] ? (
+                                <span
+                                  className={`inline-flex items-center gap-1 shrink-0 font-medium ${
+                                    channelHealth[ch.nanoid].status === 'fluide'
+                                      ? 'text-emerald-300'
+                                      : channelHealth[ch.nanoid].status === 'moyen'
+                                        ? 'text-amber-300'
+                                        : 'text-rose-300'
+                                  }`}
+                                >
+                                  ·{' '}
+                                  {channelHealth[ch.nanoid].status === 'fluide'
+                                    ? 'Fluide'
+                                    : channelHealth[ch.nanoid].status === 'moyen'
+                                      ? 'Moyen'
+                                      : 'Instable'}
+                                  {channelHealth[ch.nanoid].latencyMs
+                                    ? ` (${channelHealth[ch.nanoid].latencyMs} ms)`
+                                    : ''}
+                                </span>
+                              ) : null}
                             </p>
                           </div>
                         </div>
@@ -504,51 +953,100 @@ export default function App() {
           )}
         </section>
 
-        {/* ===== SECTION 2 : CHAÎNES SPORTIVES DU MONDE (2 COLONNES — STYLE HUHU.TO) ===== */}
+        {/* ===== SECTION 2 : CHAÎNES DIRECTES HUHU.TO & TV SPORT (2 COLONNES) ===== */}
         <section id="sport-tv" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
           <div className="flex items-end justify-between gap-4 flex-wrap">
             <div>
               <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
                 <Radio className="w-6 h-6 text-cyan-400 shrink-0" />
-                Toutes les chaînes sportives du monde
+                Chaînes directes Huhu.to & TV Sport
               </h2>
               <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                {filteredSportsChannels.length} chaînes sportives en direct (grille compacte type Huhu.to)
+                {combinedSection2Channels.length} chaînes disponibles ({huhuChannels.length} Huhu.to +{' '}
+                {sportsChannels.length} sportives) — lecture directe intégrée
               </p>
             </div>
 
-            <select
-              value={sportsCountryFilter}
-              onChange={(e) => {
-                setSportsCountryFilter(e.target.value);
-                setSportsVisible(SPORT_PAGE_SIZE);
-              }}
-              aria-label="Filtrer les chaînes sportives par pays"
-              className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
-            >
-              <option value="all">🌐 Tous les pays ({sportsChannels.length})</option>
-              {sportsCountries.map((code) => (
-                <option key={code} value={code}>
-                  {flagEmoji(code)} {countryNameMap.get(code) ?? code.toUpperCase()}
-                </option>
-              ))}
-            </select>
+            <div className="flex items-center gap-2 flex-wrap w-full lg:w-auto">
+              <select
+                value={section2Source}
+                onChange={(e) => {
+                  setSection2Source(e.target.value as 'all' | 'huhu' | 'famelack');
+                  setSportsVisible(SPORT_PAGE_SIZE);
+                }}
+                aria-label="Source des chaînes"
+                className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
+              >
+                <option value="all">Toutes (Huhu.to + Famelack)</option>
+                <option value="huhu">Huhu.to ({huhuChannels.length})</option>
+                <option value="famelack">Famelack Sport ({sportsChannels.length})</option>
+              </select>
+
+              {huhuGroups.length > 0 && section2Source !== 'famelack' && (
+                <select
+                  value={huhuGroupFilter}
+                  onChange={(e) => {
+                    setHuhuGroupFilter(e.target.value);
+                    setSportsCountryFilter('all');
+                  }}
+                  aria-label="Filtrer les chaînes Huhu.to par pays"
+                  className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
+                >
+                  <option value="all">Huhu.to : Tous les groupes</option>
+                  {huhuGroups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <select
+                value={sportsCountryFilter}
+                onChange={(e) => {
+                  setSportsCountryFilter(e.target.value);
+                  setSportsVisible(SPORT_PAGE_SIZE);
+                }}
+                aria-label="Filtrer par pays"
+                className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
+              >
+                <option value="all">🌐 Tous les pays</option>
+                {sportsCountries.map((code) => (
+                  <option key={code} value={code}>
+                    {flagEmoji(code)} {countryNameMap.get(code) ?? code.toUpperCase()}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setSortByFluidity((v) => !v)}
+                className={`min-h-11 flex items-center gap-1.5 px-3 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  sortByFluidity
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                    : 'bg-[#111722] border-white/10 text-slate-200 hover:bg-white/10'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                Les plus fluides d’abord
+              </button>
+            </div>
           </div>
 
-          {sportsStatus === 'loading' ? (
+          {sportsStatus === 'loading' && combinedSection2Channels.length === 0 ? (
             <div className="flex items-center justify-center gap-2 py-10 text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
               <Loader2 className="w-4 h-4 animate-spin text-cyan-400" />
-              Chargement des chaînes sportives…
+              Chargement des chaînes Huhu.to & TV Sport…
             </div>
-          ) : filteredSportsChannels.length === 0 ? (
+          ) : combinedSection2Channels.length === 0 ? (
             <div className="py-8 text-center text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
-              Aucune chaîne sportive trouvée.
+              Aucune chaîne trouvée pour cette recherche.
             </div>
           ) : (
             <div className="space-y-4">
-              {/* Strict 2-column Sports Channels Grid */}
+              {/* Strict 2-column Sports & Huhu.to Channels Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-                {filteredSportsChannels.slice(0, sportsVisible).map((ch) => (
+                {combinedSection2Channels.slice(0, sportsVisible).map((ch) => (
                   <button
                     key={ch.nanoid}
                     type="button"
@@ -560,13 +1058,37 @@ export default function App() {
                   >
                     <div className="min-w-0 flex items-center gap-3">
                       <span className="text-lg shrink-0" aria-hidden="true">
-                        {flagEmoji(ch.country)}
+                        {ch.country ? flagEmoji(ch.country) : '📺'}
                       </span>
                       <div className="min-w-0">
                         <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                        <p className="text-xs text-slate-400 truncate">
-                          {countryNameMap.get(ch.country.toLowerCase()) ?? ch.country.toUpperCase()} ·{' '}
-                          {ch.languages.slice(0, 2).map(languageLabel).join(', ') || 'Sport'}
+                        <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
+                          <span className="truncate">
+                            {ch.provider === 'huhu'
+                              ? `Huhu.to · ${ch.groupLabel ?? 'Direct'}`
+                              : `${countryNameMap.get(ch.country.toLowerCase()) ?? ch.country.toUpperCase()} · ${ch.languages.slice(0, 2).map(languageLabel).join(', ') || 'Sport'}`}
+                          </span>
+                          {channelHealth[ch.nanoid] && (
+                            <span
+                              className={`inline-flex items-center gap-1 shrink-0 font-medium ${
+                                channelHealth[ch.nanoid].status === 'fluide'
+                                  ? 'text-emerald-300'
+                                  : channelHealth[ch.nanoid].status === 'moyen'
+                                    ? 'text-amber-300'
+                                    : 'text-rose-300'
+                              }`}
+                            >
+                              ·{' '}
+                              {channelHealth[ch.nanoid].status === 'fluide'
+                                ? 'Fluide'
+                                : channelHealth[ch.nanoid].status === 'moyen'
+                                  ? 'Moyen'
+                                  : 'Instable'}
+                              {channelHealth[ch.nanoid].latencyMs
+                                ? ` ${channelHealth[ch.nanoid].latencyMs} ms`
+                                : ''}
+                            </span>
+                          )}
                         </p>
                       </div>
                     </div>
@@ -578,15 +1100,27 @@ export default function App() {
                 ))}
               </div>
 
-              {sportsVisible < filteredSportsChannels.length && (
-                <div className="flex justify-center">
-                  <button
-                    type="button"
-                    onClick={() => setSportsVisible((v) => v + SPORT_PAGE_SIZE)}
-                    className="min-h-10 px-5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
-                  >
-                    Voir plus de chaînes sport ({filteredSportsChannels.length - sportsVisible} restantes)
-                  </button>
+              {(sportsVisible < combinedSection2Channels.length || huhuHasMore) && (
+                <div className="flex items-center justify-center gap-3 flex-wrap">
+                  {sportsVisible < combinedSection2Channels.length && (
+                    <button
+                      type="button"
+                      onClick={() => setSportsVisible((v) => v + SPORT_PAGE_SIZE)}
+                      className="min-h-10 px-5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                    >
+                      Afficher plus ({combinedSection2Channels.length - sportsVisible} restantes)
+                    </button>
+                  )}
+                  {huhuHasMore && section2Source !== 'famelack' && (
+                    <button
+                      type="button"
+                      onClick={() => void loadMoreHuhu()}
+                      disabled={huhuLoadingMore}
+                      className="min-h-10 px-5 rounded-lg bg-cyan-400/15 hover:bg-cyan-400/25 border border-cyan-400/40 text-xs font-semibold text-cyan-200 transition-colors disabled:opacity-50"
+                    >
+                      {huhuLoadingMore ? 'Chargement…' : 'Charger +1 200 chaînes Huhu.to'}
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -602,21 +1136,25 @@ export default function App() {
                 Événements & matchs collectés en direct
               </h2>
               <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                Agent automatique ({agentMeta.onlineFeedsCount} compétitions actives · mis à jour à{' '}
-                {new Date(agentMeta.collectedAt).toLocaleTimeString('fr-FR', {
+                {liveMatches.length} directs · {upcomingMatches.length} à venir · actualisation continue ({new Date(
+                  agentMeta.collectedAt
+                ).toLocaleTimeString('fr-FR', {
                   hour: '2-digit',
                   minute: '2-digit',
-                })}
-                ) — cliquez sur un match pour le lire.
+                  second: '2-digit',
+                })})
               </p>
             </div>
 
-            <div className="flex items-center bg-[#111722] border border-white/10 rounded-lg p-1 gap-1">
-              {(['Tous', 'Football', 'Basketball', 'Tennis'] as const).map((tab) => (
+            <div className="flex items-center bg-[#111722] border border-white/10 rounded-lg p-1 gap-1 overflow-x-auto max-w-full">
+              {(['Tous', 'Football', 'Basketball', 'Tennis', 'Autres'] as const).map((tab) => (
                 <button
                   key={tab}
                   type="button"
-                  onClick={() => setActiveSportTab(tab)}
+                  onClick={() => {
+                    setActiveSportTab(tab);
+                    setMatchesVisible(20);
+                  }}
                   className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
                     activeSportTab === tab
                       ? 'bg-cyan-400 text-[#0A0E14]'
@@ -637,41 +1175,67 @@ export default function App() {
                 <span className="text-xs font-bold uppercase tracking-wider text-rose-400">
                   Matchs en cours ({visibleLiveMatches.length})
                 </span>
-                <span className="text-xs text-slate-400">FCTV33 · Huhu.to · Crifty TV</span>
+                <span className="text-xs text-slate-400">FCTV33 · Crifty TV · Huhu.to</span>
               </div>
 
               <div className="divide-y divide-white/10">
                 {visibleLiveMatches.length > 0 ? (
-                  visibleLiveMatches.map((m) => (
-                    <div
-                      key={m.id}
-                      className="px-4 py-3 flex items-center justify-between gap-3 hover:bg-white/[0.02] transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-xs text-cyan-300 font-medium truncate">
-                          {m.sport} · {m.league} · {m.statusDetail}
-                        </p>
-                        <p className="text-sm font-semibold text-white truncate mt-0.5">
-                          {m.homeTeam}{' '}
-                          <span className="font-mono-tabular text-cyan-300 mx-1">
-                            {m.homeScore} - {m.awayScore}
-                          </span>{' '}
-                          {m.awayTeam}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlayingChannel(null);
-                          setPlayingMatch(m);
-                        }}
-                        className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold shrink-0 transition-colors"
+                  visibleLiveMatches.map((m) => {
+                    const analysis = matchAnalyses[m.id];
+                    const radarJustUpdated = (radarHighlightedIds[m.id] ?? 0) > nowMs;
+                    return (
+                      <div
+                        key={m.id}
+                        className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
+                          radarJustUpdated
+                            ? 'bg-emerald-500/10 hover:bg-emerald-500/15'
+                            : 'hover:bg-white/[0.02]'
+                        }`}
                       >
-                        <Play className="w-3 h-3 fill-current" />
-                        Lire
-                      </button>
-                    </div>
-                  ))
+                        <div className="min-w-0">
+                          <p className="text-xs text-cyan-300 font-medium truncate">
+                            {m.sport} · {m.league} · {m.statusDetail}
+                            {radarJustUpdated ? ' · ⚡ Mis à jour' : ''}
+                          </p>
+                          <p className="text-sm font-semibold text-white truncate mt-0.5">
+                            {m.homeTeam}{' '}
+                            <span className="font-mono-tabular text-cyan-300 mx-1">
+                              {m.homeScore} - {m.awayScore}
+                            </span>{' '}
+                            {m.awayTeam}
+                          </p>
+                          {analysis && (
+                            <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
+                              Analyse : {analysis.prediction.favoriteLabel} ({Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
+                              {analysis.homeForm.length > 0 ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}` : ''}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setAnalyzingMatch(m)}
+                            title="Voir l’analyse détaillée du match"
+                            className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                          >
+                            <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
+                            <span className="hidden sm:inline">Analyser</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlayingChannel(null);
+                              setPlayingMatch(m);
+                            }}
+                            className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold shrink-0 transition-colors"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            Lire
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
                 ) : (
                   <>
                     <div className="px-4 py-3 text-xs text-slate-400">
@@ -694,17 +1258,27 @@ export default function App() {
                             {m.awayTeam}
                           </p>
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPlayingChannel(null);
-                            setPlayingMatch(m);
-                          }}
-                          className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 shrink-0 transition-colors"
-                        >
-                          <Play className="w-3 h-3" />
-                          Flux TV
-                        </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setAnalyzingMatch(m)}
+                            title="Voir l’analyse du match"
+                            className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                          >
+                            <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPlayingChannel(null);
+                              setPlayingMatch(m);
+                            }}
+                            className="min-h-9 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-cyan-400 hover:text-[#0A0E14] border border-white/10 text-xs font-semibold text-slate-200 shrink-0 transition-colors"
+                          >
+                            <Play className="w-3 h-3" />
+                            Flux TV
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </>
@@ -727,8 +1301,9 @@ export default function App() {
                     Aucun match à venir trouvé pour cette sélection.
                   </div>
                 ) : (
-                  visibleUpcomingMatches.slice(0, 8).map((m) => {
+                  visibleUpcomingMatches.slice(0, matchesVisible).map((m) => {
                     const sub = subscribedIds.has(m.id);
+                    const analysis = matchAnalyses[m.id];
                     const timeStr = new Date(m.startTimeMs).toLocaleTimeString('fr-FR', {
                       hour: '2-digit',
                       minute: '2-digit',
@@ -748,9 +1323,25 @@ export default function App() {
                           <p className="text-sm font-semibold text-white truncate mt-0.5">
                             {m.homeTeam} <span className="text-slate-500">vs</span> {m.awayTeam}
                           </p>
+                          {analysis && (
+                            <p className="text-[11px] text-emerald-300/90 truncate mt-0.5">
+                              Analyse : {analysis.prediction.favoriteLabel} ({Math.max(analysis.prediction.homePct, analysis.prediction.awayPct)}%)
+                              {analysis.homeForm.length > 0 ? ` · Forme ${analysis.homeForm.slice(0, 3).join('-')}` : ''}
+                            </p>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setAnalyzingMatch(m)}
+                            title="Voir l’analyse statistique"
+                            className="min-h-9 flex items-center gap-1 px-2.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                          >
+                            <BarChart3 className="w-3.5 h-3.5 text-cyan-300" />
+                            <span className="hidden sm:inline">Analyser</span>
+                          </button>
+
                           <button
                             type="button"
                             onClick={() => toggleSubscribe(m.id)}
@@ -781,6 +1372,18 @@ export default function App() {
                   })
                 )}
               </div>
+
+              {visibleUpcomingMatches.length > matchesVisible && (
+                <div className="px-4 py-3 border-t border-white/10 flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => setMatchesVisible((v) => v + 20)}
+                    className="min-h-9 px-4 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                  >
+                    Voir plus de matchs ({visibleUpcomingMatches.length - matchesVisible} restants)
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         </section>
@@ -808,13 +1411,17 @@ export default function App() {
             ))}
           </div>
         </section>
+          </>
+        )}
       </main>
 
-      {/* ===== INTEGRATED PLAYER & NOTIFICATIONS MODALS ===== */}
+      {/* ===== INTEGRATED PLAYER, ANALYSIS & NOTIFICATIONS MODALS ===== */}
       <LiveStreamModal
         channel={playingChannel}
         match={playingMatch}
-        sportsChannels={sportsChannels}
+        sportsChannels={modalSportsChannels}
+        allChannels={allReplacementChannels}
+        channelHealth={channelHealth}
         countryName={
           playingChannel
             ? countryNameMap.get(playingChannel.country.toLowerCase())
@@ -825,6 +1432,19 @@ export default function App() {
           setPlayingChannel(null);
           setPlayingMatch(null);
         }}
+      />
+
+      <MatchAnalysisModal
+        match={analyzingMatch}
+        cachedAnalysis={analyzingMatch ? matchAnalyses[analyzingMatch.id] : undefined}
+        onSaveAnalysis={(analysis) =>
+          setMatchAnalyses((prev) => ({ ...prev, [analysis.matchId]: analysis }))
+        }
+        onWatchMatch={(m) => {
+          setPlayingChannel(null);
+          setPlayingMatch(m);
+        }}
+        onClose={() => setAnalyzingMatch(null)}
       />
 
       <NotificationsModal

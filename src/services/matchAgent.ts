@@ -12,7 +12,7 @@ export const STREAM_PORTALS: PortalSource[] = [
     id: 'huhu',
     name: 'Huhu.to',
     url: 'https://huhu.to/#/channels',
-    description: 'Grille directe de chaînes TV sportives et nationales',
+    description: 'Grille directe de 3 000+ chaînes TV sportives et nationales',
     searchUrl: () => 'https://huhu.to/#/channels',
   },
   {
@@ -37,21 +37,16 @@ interface EspnCompetitor {
   team?: { shortDisplayName?: string; displayName?: string };
 }
 
-interface EspnBroadcast {
-  names?: string[];
-}
-
 interface EspnEvent {
   id: string;
   date?: string;
-  name?: string;
   status?: {
     type?: { state?: 'pre' | 'in' | 'post'; shortDetail?: string; description?: string };
-    displayClock?: string;
   };
   competitions?: Array<{
     competitors?: EspnCompetitor[];
-    broadcasts?: EspnBroadcast[];
+    broadcasts?: Array<{ names?: string[] }>;
+    notes?: Array<{ headline?: string }>;
   }>;
 }
 
@@ -60,49 +55,12 @@ interface EspnScoreboardResponse {
   events?: EspnEvent[];
 }
 
-interface LeagueFeed {
-  url: string;
-  sport: SportCategory;
-  fallbackLeague: string;
-  sourceLabel: string;
-}
-
-const SPORTS_FEEDS: LeagueFeed[] = [
+const FALLBACK_FEEDS: Array<{ url: string; sport: SportCategory; fallbackLeague: string; sourceLabel: string }> = [
   {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/scoreboard',
+    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?limit=500',
     sport: 'Football',
-    fallbackLeague: 'Ligue 1',
-    sourceLabel: 'FCTV33 · Flux Football',
-  },
-  {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard',
-    sport: 'Football',
-    fallbackLeague: 'Premier League',
-    sourceLabel: 'Huhu.to · Flux Football',
-  },
-  {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard',
-    sport: 'Football',
-    fallbackLeague: 'Ligue des Champions',
-    sourceLabel: 'Crifty TV · Flux Europe',
-  },
-  {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/scoreboard',
-    sport: 'Football',
-    fallbackLeague: 'LaLiga',
-    sourceLabel: 'FCTV33 · Flux Espagne',
-  },
-  {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/scoreboard',
-    sport: 'Football',
-    fallbackLeague: 'Serie A',
-    sourceLabel: 'Huhu.to · Flux Italie',
-  },
-  {
-    url: 'https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/scoreboard',
-    sport: 'Football',
-    fallbackLeague: 'Bundesliga',
-    sourceLabel: 'Crifty TV · Flux Allemagne',
+    fallbackLeague: 'Football mondial',
+    sourceLabel: 'FCTV33 · Direct mondial',
   },
   {
     url: 'https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard',
@@ -114,7 +72,25 @@ const SPORTS_FEEDS: LeagueFeed[] = [
     url: 'https://site.api.espn.com/apis/site/v2/sports/tennis/atp/scoreboard',
     sport: 'Tennis',
     fallbackLeague: 'ATP Tour',
-    sourceLabel: 'Famelack · Flux Tennis',
+    sourceLabel: 'Huhu.to · Tennis ATP',
+  },
+  {
+    url: 'https://site.api.espn.com/apis/site/v2/sports/tennis/wta/scoreboard',
+    sport: 'Tennis',
+    fallbackLeague: 'WTA Tour',
+    sourceLabel: 'Huhu.to · Tennis WTA',
+  },
+  {
+    url: 'https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard',
+    sport: 'Autres',
+    fallbackLeague: 'NHL',
+    sourceLabel: 'Crifty TV · Hockey',
+  },
+  {
+    url: 'https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard',
+    sport: 'Autres',
+    fallbackLeague: 'NFL',
+    sourceLabel: 'Crifty TV · NFL',
   },
 ];
 
@@ -133,8 +109,26 @@ export interface AgentCollectionResult {
 }
 
 export async function runMatchCollectorAgent(signal?: AbortSignal): Promise<AgentCollectionResult> {
+  // Primary: server-side multi-source aggregator (/api/matches: FotMob 230+ live/upcoming matches + 7 global ESPN feeds)
+  try {
+    const res = await fetch('/api/matches', { signal });
+    if (res.ok) {
+      const data = (await res.json()) as AgentCollectionResult;
+      if (
+        Array.isArray(data.liveMatches) &&
+        Array.isArray(data.upcomingMatches) &&
+        data.onlineFeedsCount > 0
+      ) {
+        return data;
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+
+  // Fallback: direct CORS ESPN global feeds
   const results = await Promise.allSettled(
-    SPORTS_FEEDS.map(async (feed) => {
+    FALLBACK_FEEDS.map(async (feed) => {
       const res = await fetch(feed.url, { signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as EspnScoreboardResponse;
@@ -152,7 +146,7 @@ export async function runMatchCollectorAgent(signal?: AbortSignal): Promise<Agen
     onlineFeedsCount += 1;
 
     const { feed, data } = res.value;
-    const leagueName = data.leagues?.[0]?.abbreviation || data.leagues?.[0]?.name || feed.fallbackLeague;
+    const baseLeague = data.leagues?.[0]?.abbreviation || data.leagues?.[0]?.name || feed.fallbackLeague;
 
     (data.events ?? []).forEach((ev) => {
       const comp = ev.competitions?.[0];
@@ -172,11 +166,12 @@ export async function runMatchCollectorAgent(signal?: AbortSignal): Promise<Agen
         (phase === 'live' ? 'En direct' : 'Programmé');
 
       const broadcasterHint = comp?.broadcasts?.[0]?.names?.[0];
+      const noteLeague = comp?.notes?.[0]?.headline;
 
       const match: CollectedMatch = {
         id: `${feed.sport}_${ev.id}`,
         sport: feed.sport,
-        league: leagueName,
+        league: noteLeague || baseLeague,
         homeTeam,
         awayTeam,
         homeScore: home.score ?? '0',

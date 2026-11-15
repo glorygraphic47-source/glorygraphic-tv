@@ -1,4 +1,4 @@
-export type SportCategory = 'Football' | 'Basketball' | 'Tennis' | 'Rugby' | 'Autre';
+export type SportCategory = 'Football' | 'Basketball' | 'Tennis' | 'Autres';
 
 export type MatchPhase = 'live' | 'upcoming' | 'finished';
 
@@ -38,3 +38,30 @@ export interface ToastMessage {
   message: string;
   tone: 'info' | 'success' | 'warning' | 'error';
 }
+
+export type FluidityStatus = 'fluide' | 'moyen' | 'hors_ligne';
+
+export interface ChannelHealth {
+  id: string;
+  status: FluidityStatus;
+  latencyMs: number | null;
+  checkedAt: number;
+}
+
+export interface MatchAnalysis {
+  matchId: string;
+  homeForm: string[];
+  awayForm: string[];
+  h2h: { homeWins: number; draws: number; awayWins: number } | null;
+  prediction: {
+    homePct: number;
+    drawPct: number;
+    awayPct: number;
+    favoriteLabel: string;
+  };
+  venue?: string;
+  liveStats: Array<{ label: string; home: string; away: string }>;
+  facts: string[];
+  updatedAt: number;
+}
+

@@ -10,6 +10,9 @@ export interface FamelackChannel {
   languages: string[];
   country: string;
   isGeoBlocked: boolean;
+  provider?: 'famelack' | 'huhu';
+  huhuPlayUrl?: string;
+  groupLabel?: string;
 }
 
 export interface FamelackCountry {
