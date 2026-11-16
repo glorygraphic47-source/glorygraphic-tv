@@ -1,3 +1,4 @@
+import { MatchVideoSearch } from '@/src/components/MatchVideoSearch';
 import { IdentityImage } from '@/src/components/IdentityImage';
 import { reconcileFixtures } from '@/src/services/fixtureIdentity';
 import { getChannelsForMatch } from '@/src/services/channelMatcher';
@@ -589,6 +590,7 @@ export default function App() {
                         </div>
                       )}
                     </div>
+                    <MatchVideoSearch match={m} />
                   </article>
                 );
               })}
@@ -639,6 +641,7 @@ export default function App() {
                         <BellRing className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                    <MatchVideoSearch match={m} />
                   </article>
                 );
               })}
