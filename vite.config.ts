@@ -1,22 +1,36 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import path from 'path';
-import {defineConfig} from 'vite';
-import {VitePWA} from 'vite-plugin-pwa';
+import legacy from '@vitejs/plugin-legacy';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vite';
+import { VitePWA } from 'vite-plugin-pwa';
+
+const projectRoot = fileURLToPath(new URL('.', import.meta.url));
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
+
       tailwindcss(),
+
+      legacy({
+        targets: ['Chrome >= 70', 'Safari >= 12.1'],
+        polyfills: true,
+        renderLegacyChunks: true,
+      }),
+
       VitePWA({
         registerType: 'autoUpdate',
+
         includeAssets: [
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
         ],
+
         manifest: {
           id: '/',
           name: 'GloryGraphic TV',
@@ -29,6 +43,7 @@ export default defineConfig(() => {
           start_url: '/',
           scope: '/',
           lang: 'fr',
+
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -50,11 +65,20 @@ export default defineConfig(() => {
             },
           ],
         },
+
         workbox: {
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          cleanupOutdatedCaches: true,
+
+          globPatterns: [
+            '**/*.{js,css,html,ico,png,svg,woff,woff2}',
+          ],
+
           globIgnores: ['**/assets/aistudio/**'],
+
           navigateFallbackDenylist: [/^\/api\//],
+
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,
@@ -86,22 +110,22 @@ export default defineConfig(() => {
             },
           ],
         },
+
         devOptions: {
           enabled: true,
           type: 'module',
         },
       }),
     ],
+
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(projectRoot, '.'),
       },
     },
+
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
