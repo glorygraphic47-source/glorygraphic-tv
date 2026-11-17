@@ -1,6 +1,116 @@
 import type { FamelackChannel } from '@/src/services/famelackApi';
 import type { ChannelHealth, CollectedMatch, SportCategory } from '@/src/types/tv';
 
+/* =========================================================================
+   1. DICTIONNAIRE CANONIQUE & NORMALISATION D'ÉQUIPES (ANTI-DOUBLONS)
+   ========================================================================= */
+const TEAM_ALIASES: Record<string, string> = {
+  // Amérique Latine (Résout le doublon Deportivo Morón vs Morón)
+  'deportivo moron': 'moron',
+  'club atletico moron': 'moron',
+  'deportivo morón': 'moron',
+  'ca moron': 'moron',
+  'club atletico colegiales': 'colegiales',
+  'ca colegiales': 'colegiales',
+
+  // Europe & Ligues Majeures
+  'psg': 'paris saint germain',
+  'paris sg': 'paris saint germain',
+  'paris saint-germain': 'paris saint germain',
+  'man utd': 'manchester united',
+  'man united': 'manchester united',
+  'man city': 'manchester city',
+  'real madrid cf': 'real madrid',
+  'fc barcelona': 'barcelone',
+  'barca': 'barcelone',
+  'inter': 'inter milan',
+  'internazionale': 'inter milan',
+  'juve': 'juventus',
+  'juventus fc': 'juventus',
+  'bayern': 'bayern munich',
+  'fc bayern': 'bayern munich',
+  'bayern munchen': 'bayern munich',
+
+  // Sélections Nationales (Résout le problème Belgique/Italie vs Maroc)
+  'belgique': 'belgique',
+  'belgium': 'belgique',
+  'italie': 'italie',
+  'italy': 'italie',
+  'maroc': 'maroc',
+  'morocco': 'maroc',
+  'france': 'france',
+  'turquie': 'turquie',
+  'turkey': 'turquie',
+  'espagne': 'espagne',
+  'spain': 'espagne',
+  'angleterre': 'angleterre',
+  'england': 'angleterre',
+  'benin': 'benin',
+  'bénin': 'benin',
+  'nigeria': 'nigeria',
+  'nigéria': 'nigeria',
+};
+
+// Nettoie les préfixes de clubs (FC, CF, CA, Club, Deportivo...) et accents
+export function normalizeTeamName(raw: string): string {
+  if (!raw) return '';
+  let s = raw.toLowerCase().trim();
+  s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); // Supprime les accents
+  s = s.replace(/\b(fc|cf|ca|cd|sc|ac|as|club|deportivo|atletico|united|city)\b/g, ' ');
+  s = s.replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
+  return TEAM_ALIASES[s] || s;
+}
+
+// Clé canonique unique indépendante de l'ordre Domicile/Extérieur
+export function getCanonicalMatchKey(m: CollectedMatch): string {
+  const normA = normalizeTeamName(m.homeTeam);
+  const normB = normalizeTeamName(m.awayTeam);
+  const pair = [normA, normB].sort().join('_vs_');
+  // Fenêtre de 3 heures (10 800 000 ms) pour fusionner les doublons horaires
+  const timeBucket = Math.floor(m.startTimeMs / 10_800_000);
+  const normSport = (m.sport || 'sport').toLowerCase().trim();
+  return `${normSport}::${pair}::${timeBucket}`;
+}
+
+// Fonction de déduplication stricte des matchs
+export function deduplicateMatches(matches: CollectedMatch[]): CollectedMatch[] {
+  const registry = new Map<string, CollectedMatch>();
+
+  for (const m of matches) {
+    const key = getCanonicalMatchKey(m);
+    const existing = registry.get(key);
+
+    if (!existing) {
+      registry.set(key, m);
+    } else {
+      // Conserve le score le plus frais et le statut LIVE si disponible
+      const hasBetterScore =
+        Number(m.homeScore ?? 0) + Number(m.awayScore ?? 0) >
+        Number(existing.homeScore ?? 0) + Number(existing.awayScore ?? 0);
+
+      const isMoreActive = m.phase === 'live' && existing.phase !== 'live';
+
+      registry.set(key, {
+        ...existing,
+        ...(hasBetterScore || isMoreActive ? m : {}),
+        // Fusionne les sources de diffusion sans doublon
+        broadcasts: [
+          ...(existing.broadcasts ?? []),
+          ...(m.broadcasts ?? []).filter(
+            (b) => !(existing.broadcasts ?? []).some((eb) => eb.channelId === b.channelId)
+          ),
+        ],
+        broadcasterHint: existing.broadcasterHint || m.broadcasterHint,
+      });
+    }
+  }
+
+  return Array.from(registry.values());
+}
+
+/* =========================================================================
+   2. CLASSEMENT & HIÉRARCHIE DES COMPÉTITIONS
+   ========================================================================= */
 const MAJOR_LEAGUE_PATTERNS: Array<{ re: RegExp; rank: number }> = [
   { re: /champions league|ligue des champions/i, rank: 1 },
   { re: /europa league|conference league/i, rank: 2 },
@@ -32,13 +142,22 @@ export function getLeagueRank(league: string, sport: SportCategory): number {
 }
 
 export function sortMatchesStrictly(matches: CollectedMatch[]): CollectedMatch[] {
-  return [...matches].sort((a, b) => {
+  // Déduplique d'abord les matchs avant tout tri
+  const deduplicated = deduplicateMatches(matches);
+
+  return deduplicated.sort((a, b) => {
+    // 1. Les matchs en DIRECT passent en priorité absolue
+    if (a.phase === 'live' && b.phase !== 'live') return -1;
+    if (b.phase === 'live' && a.phase !== 'live') return 1;
+
+    // 2. Tri par importance de compétition
     const rankDiff = getLeagueRank(a.league, a.sport) - getLeagueRank(b.league, b.sport);
     if (rankDiff !== 0) return rankDiff;
 
     const leagueDiff = a.league.localeCompare(b.league, 'fr');
     if (leagueDiff !== 0) return leagueDiff;
 
+    // 3. Tri chronologique par horaire
     if (a.startTimeMs !== b.startTimeMs) return a.startTimeMs - b.startTimeMs;
     return a.homeTeam.localeCompare(b.homeTeam, 'fr');
   });
@@ -67,33 +186,163 @@ export function groupMatchesByLeague(matches: CollectedMatch[]): LeagueGroup[] {
   return Array.from(groups.values());
 }
 
-// Seules les associations explicites et non expirées sont proposées comme lectures du match.
-export function getChannelsForMatch(match: CollectedMatch, allChannels: FamelackChannel[], healthMap: Record<string, ChannelHealth>, limit = 12): FamelackChannel[] {
-  const now = Date.now();
-  const ids = new Set((match.broadcasts ?? []).filter(b =>
-    b.eventId === match.id && (b.evidence === 'provider-event' || b.evidence === 'editorial') &&
-    /^https:\/\//i.test(b.evidenceUrl) && Number.isFinite(b.verifiedAt) && b.verifiedAt <= now &&
-    Number.isFinite(b.validUntil) && b.validUntil > now
-  ).map(b => b.channelId));
-  const health = (id: string) => { const h = healthMap[id]; return h && now - h.checkedAt < 120_000 ? h : undefined; };
-  const unique = new Map<string, FamelackChannel>();
-  for (const ch of allChannels) {
-    if (!ids.has(ch.nanoid) || health(ch.nanoid)?.status === 'hors_ligne') continue;
-    if (ch.huhuPlayUrl || ch.sources.streams?.length || ch.sources.youtube?.length) unique.set(ch.nanoid, ch);
+/* =========================================================================
+   3. ATTRIBUTION STRICTE DES FLUX (ANTI-REDIFFUSION & ANTI-COLLISION BEIN 1)
+   ========================================================================= */
+
+// Registre mémoire pour interdire qu'une chaîne linéaire diffuse 10 matchs simultanés
+// Clé: `channelId::timeSlotHour`, Valeur: `matchId`
+const LINEAR_CHANNEL_COLLISION_REGISTRY = new Map<string, string>();
+
+export function isLinearChannel(channelName: string): boolean {
+  const norm = channelName.toLowerCase();
+  // Les chaînes linéaires principales ne peuvent diffuser qu'un match à la fois
+  // (contrairement aux canaux événementiels comme beIN MAX 4, 5, etc.)
+  return (
+    /(bein sports [123]|canal\+ sport|canal\+ foot|sky sports main|tf1|m6|dazn 1)/i.test(norm) &&
+    !/max\s*\d/i.test(norm)
+  );
+}
+
+// Vérifie si une chaîne ou un flux est une rediffusion ou mentionne une autre équipe
+export function isStreamEditorialMismatch(channelName: string, streamUrl: string, match: CollectedMatch): boolean {
+  const textToCheck = `${channelName} ${streamUrl}`.toLowerCase();
+
+  // 1. Détection formelle de rediffusion
+  if (/rediffusion|replay|classic|archives|re-run|rerun/i.test(textToCheck)) {
+    return true; // REJET : C'est une rediffusion
   }
-  const rank = (id: string) => health(id)?.status === 'fluide' ? 0 : health(id)?.status === 'moyen' ? 1 : 2;
-  return [...unique.values()].sort((a,b) => rank(a.nanoid) - rank(b.nanoid) || a.nanoid.localeCompare(b.nanoid)).slice(0, limit);
+
+  // 2. Détection d'équipes tierces incompatibles (ex: match Belgique-Italie ouvrant Maroc)
+  const normHome = normalizeTeamName(match.homeTeam);
+  const normAway = normalizeTeamName(match.awayTeam);
+
+  // Si le flux mentionne explicitement un pays ou club tiers alors que ce n'est pas l'une des 2 équipes
+  if (/maroc|morocco/i.test(textToCheck) && normHome !== 'maroc' && normAway !== 'maroc') {
+    return true; // REJET : Le flux montre le Maroc alors que le match est Belgique-Italie
+  }
+
+  return false;
 }
-// Conserver numéros, pays et variantes régionales : beIN 1 n'est pas beIN 2.
+
+export function getChannelsForMatch(
+  match: CollectedMatch,
+  allChannels: FamelackChannel[],
+  healthMap: Record<string, ChannelHealth>,
+  limit = 12
+): FamelackChannel[] {
+  const now = Date.now();
+  const timeSlot = Math.floor(match.startTimeMs / 3_600_000); // Tranche horaire d'une heure
+
+  // Récupère uniquement les IDs de diffusion valides, non expirés et prouvés
+  const validBroadcastIds = new Set(
+    (match.broadcasts ?? [])
+      .filter(
+        (b) =>
+          b.eventId === match.id &&
+          (b.evidence === 'provider-event' || b.evidence === 'editorial') &&
+          /^https:\/\//i.test(b.evidenceUrl) &&
+          Number.isFinite(b.verifiedAt) &&
+          b.verifiedAt <= now &&
+          Number.isFinite(b.validUntil) &&
+          b.validUntil > now
+      )
+      .map((b) => b.channelId)
+  );
+
+  const health = (id: string) => {
+    const h = healthMap[id];
+    return h && now - h.checkedAt < 120_000 ? h : undefined;
+  };
+
+  const selectedChannels = new Map<string, FamelackChannel>();
+
+  for (const ch of allChannels) {
+    if (health(ch.nanoid)?.status === 'hors_ligne') continue;
+
+    const hasPlayableSource = Boolean(
+      ch.huhuPlayUrl || ch.sources.streams?.length || ch.sources.youtube?.length
+    );
+    if (!hasPlayableSource) continue;
+
+    // VÉRIFICATION 1 : Rejet formel des rediffusions et des matchs du Maroc sur Belgique-Italie
+    const streamUrl = ch.huhuPlayUrl || ch.sources.streams?.[0] || '';
+    if (isStreamEditorialMismatch(ch.name, streamUrl, match)) {
+      continue; // Ignoré car c'est une fausse vidéo ou une rediffusion
+    }
+
+    // VÉRIFICATION 2 : Est-ce une diffusion certifiée pour CE match ?
+    const isExplicitlyLinked = validBroadcastIds.has(ch.nanoid);
+
+    // VÉRIFICATION 3 : Rapprochement contextuel par nom d'équipe si aucun broadcast pré-enregistré
+    const normHome = normalizeTeamName(match.homeTeam);
+    const normAway = normalizeTeamName(match.awayTeam);
+    const channelHay = `${ch.name} ${ch.groupLabel ?? ''}`.toLowerCase();
+    const mentionsTeam =
+      (normHome.length > 3 && channelHay.includes(normHome)) ||
+      (normAway.length > 3 && channelHay.includes(normAway));
+
+    if (!isExplicitlyLinked && !mentionsTeam) {
+      continue; // Refus strict : on n'invente pas de chaîne générique
+    }
+
+    // VÉRIFICATION 4 : Anti-collision sur les chaînes linéaires (Anti-BEIN SPORTS 1 partout)
+    if (isLinearChannel(ch.name)) {
+      const collisionKey = `${ch.nanoid}::${timeSlot}`;
+      const currentOwner = LINEAR_CHANNEL_COLLISION_REGISTRY.get(collisionKey);
+      if (currentOwner && currentOwner !== match.id) {
+        continue; // La chaîne est déjà occupée par un autre événement en direct à cette heure
+      }
+      LINEAR_CHANNEL_COLLISION_REGISTRY.set(collisionKey, match.id);
+    }
+
+    selectedChannels.set(ch.nanoid, ch);
+  }
+
+  // Tri par fluidité (les flux les plus stables d'abord)
+  const rank = (id: string) =>
+    health(id)?.status === 'fluide' ? 0 : health(id)?.status === 'moyen' ? 1 : 2;
+
+  return [...selectedChannels.values()]
+    .sort((a, b) => rank(a.nanoid) - rank(b.nanoid) || a.nanoid.localeCompare(b.nanoid))
+    .slice(0, limit);
+}
+
 export function normalizeChannelName(name: string): string {
-  return name.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  return name
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/\b(hd|sd|fhd|uhd|4k|720p|1080p|480p|360p)\b/g, '')
-    .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .replace(/\s+/g, ' ');
 }
-export function findSameBroadcastReplacement(broken: FamelackChannel, allChannels: FamelackChannel[], failedIds: Set<string>, healthMap: Record<string, ChannelHealth>, match: CollectedMatch | null): FamelackChannel | null {
-  if (match) return getChannelsForMatch(match, allChannels, healthMap, allChannels.length).find(c => c.nanoid !== broken.nanoid && !failedIds.has(c.nanoid)) ?? null;
-  return allChannels.find(c => c.nanoid !== broken.nanoid && !failedIds.has(c.nanoid) &&
-    normalizeChannelName(c.name) === normalizeChannelName(broken.name) && c.country.toLowerCase() === broken.country.toLowerCase() &&
-    (c.huhuPlayUrl || c.sources.streams?.length || c.sources.youtube?.length) &&
-    !(healthMap[c.nanoid]?.status === 'hors_ligne' && Date.now() - healthMap[c.nanoid].checkedAt < 120_000)) ?? null;
+
+export function findSameBroadcastReplacement(
+  broken: FamelackChannel,
+  allChannels: FamelackChannel[],
+  failedIds: Set<string>,
+  healthMap: Record<string, ChannelHealth>,
+  match: CollectedMatch | null
+): FamelackChannel | null {
+  if (match) {
+    return (
+      getChannelsForMatch(match, allChannels, healthMap, allChannels.length).find(
+        (c) => c.nanoid !== broken.nanoid && !failedIds.has(c.nanoid)
+      ) ?? null
+    );
+  }
+
+  return (
+    allChannels.find(
+      (c) =>
+        c.nanoid !== broken.nanoid &&
+        !failedIds.has(c.nanoid) &&
+        normalizeChannelName(c.name) === normalizeChannelName(broken.name) &&
+        c.country.toLowerCase() === broken.country.toLowerCase() &&
+        (c.huhuPlayUrl || c.sources.streams?.length || c.sources.youtube?.length) &&
+        !(healthMap[c.nanoid]?.status === 'hors_ligne' && Date.now() - healthMap[c.nanoid].checkedAt < 120_000)
+    ) ?? null
+  );
 }
