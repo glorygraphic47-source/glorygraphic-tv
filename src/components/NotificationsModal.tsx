@@ -1,5 +1,6 @@
 import { Bell, BellOff, CheckCircle2, Clock } from 'lucide-react';
 import { Modal } from '@/src/components/Modal';
+import { DEFAULT_TIMEZONE, formatMatchLocalTime } from '@/src/utils/timezones';
 import type { CollectedMatch, NotificationHistoryItem } from '@/src/types/tv';
 
 interface NotificationsModalProps {
@@ -10,6 +11,7 @@ interface NotificationsModalProps {
   onToggleSubscribe: (id: string) => void;
   history: NotificationHistoryItem[];
   nowMs: number;
+  timeZone?: string;
 }
 
 function formatTimeLeft(startTimeMs: number, nowMs: number): string {
@@ -28,6 +30,7 @@ export function NotificationsModal({
   onToggleSubscribe,
   history,
   nowMs,
+  timeZone = DEFAULT_TIMEZONE,
 }: NotificationsModalProps) {
   const subscribed = upcomingMatches.filter((m) => subscribedIds.has(m.id));
 
@@ -101,10 +104,7 @@ export function NotificationsModal({
                     <p className="text-xs text-slate-400 mt-0.5">{item.body}</p>
                   </div>
                   <span className="font-mono-tabular text-xs text-slate-500 shrink-0">
-                    {new Date(item.timestamp).toLocaleTimeString('fr-FR', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                    {formatMatchLocalTime(item.timestamp, timeZone)}
                   </span>
                 </div>
               ))}

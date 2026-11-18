@@ -77,7 +77,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
       nextCursorVal = next;
     } else if (cursor > 0) {
-      const offsets = [cursor, cursor + 300, cursor + 600, cursor + 900];
+      const offsets = [cursor, cursor + 300, cursor + 600];
       const settled = await Promise.allSettled(
         offsets.map((off) => fetchPage({ cursor: String(off) }))
       );
@@ -86,12 +86,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         .map((r) => r.value);
       nextCursorVal = pages[pages.length - 1]?.nextCursor ?? null;
     } else {
-      // Initial load: fetch core catalog + France, France Sport, UK, Spain, Italy, Germany + top sports keywords in parallel
+      // Focused multi-country & national selection: full France (TF1, France 2/3/5, M6, Canal+, beIN) + key international sports networks
       const requests: Array<Promise<HuhuCatalogResponse>> = [
-        fetchPage({}),
-        fetchPage({ cursor: '300' }),
-        fetchPage({ cursor: '600' }),
-        fetchPage({ cursor: '900' }),
         fetchPage({ 'filter[group]': 'France Sport' }),
         fetchPage({ 'filter[group]': 'France' }),
         fetchPage({ 'filter[group]': 'France', cursor: '300' }),
@@ -99,20 +95,25 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         fetchPage({ 'filter[group]': 'Spain' }),
         fetchPage({ 'filter[group]': 'Italy' }),
         fetchPage({ 'filter[group]': 'Germany' }),
+        fetchPage({ 'filter[group]': 'Portugal' }),
+        fetchPage({ 'filter[group]': 'Arabia' }),
+        fetchPage({ search: 'tf1' }),
+        fetchPage({ search: 'france 2' }),
+        fetchPage({ search: 'm6' }),
         fetchPage({ search: 'bein' }),
         fetchPage({ search: 'canal' }),
         fetchPage({ search: 'dazn' }),
         fetchPage({ search: 'rmc' }),
         fetchPage({ search: 'eurosport' }),
         fetchPage({ search: 'sky sport' }),
-        fetchPage({ search: 'tf1' }),
+        fetchPage({ search: 'espn' }),
       ];
 
       const settled = await Promise.allSettled(requests);
       pages = settled
         .filter((r): r is PromiseFulfilledResult<HuhuCatalogResponse> => r.status === 'fulfilled')
         .map((r) => r.value);
-      nextCursorVal = pages[3]?.nextCursor ?? '1200';
+      nextCursorVal = '300';
     }
 
     const seen = new Set<string>();
@@ -136,7 +137,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         items,
         groups,
         nextCursor: nextCursorVal ? Number(nextCursorVal) : null,
-        hasMore: Boolean(nextCursorVal) && items.length >= 250,
+        hasMore: Boolean(nextCursorVal) && items.length >= 200,
       })
     );
   } catch (err) {

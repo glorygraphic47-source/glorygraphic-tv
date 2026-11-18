@@ -1,7 +1,8 @@
 <!doctype html>
-<html lang="fr">
+<html lang="fr" style="background-color:#0A0E14;color:#F1F5F9;">
   <head>
     <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="theme-color" content="#0A0E14" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -20,9 +21,76 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700;800&family=JetBrains+Mono:wght@400;500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          if (typeof globalThis === 'undefined') {
+            window.globalThis = window;
+          }
+          if (typeof Promise !== 'undefined' && typeof Promise.allSettled !== 'function') {
+            Promise.allSettled = function (promises) {
+              return Promise.all(
+                Array.prototype.map.call(promises, function (p) {
+                  return Promise.resolve(p).then(
+                    function (value) { return { status: 'fulfilled', value: value }; },
+                    function (reason) { return { status: 'rejected', reason: reason }; }
+                  );
+                })
+              );
+            };
+          }
+          if (typeof Object.fromEntries !== 'function') {
+            Object.fromEntries = function (entries) {
+              var obj = {};
+              if (entries) {
+                for (var i = 0; i < entries.length; i++) {
+                  obj[entries[i][0]] = entries[i][1];
+                }
+              }
+              return obj;
+            };
+          }
+          if (typeof window.ResizeObserver === 'undefined') {
+            window.ResizeObserver = function () {
+              this.observe = function () {};
+              this.unobserve = function () {};
+              this.disconnect = function () {};
+            };
+          }
+          if (typeof window.AbortController === 'undefined') {
+            window.AbortController = function () {
+              this.signal = { aborted: false, addEventListener: function () {}, removeEventListener: function () {} };
+              this.abort = function () { this.signal.aborted = true; };
+            };
+          }
+          if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              var removedDevSw = false;
+              for (var i = 0; i < regs.length; i++) {
+                var r = regs[i];
+                var url = (r.active && r.active.scriptURL) || (r.waiting && r.waiting.scriptURL) || (r.installing && r.installing.scriptURL) || '';
+                if (url.indexOf('dev-sw.js') !== -1) {
+                  r.unregister();
+                  removedDevSw = true;
+                }
+              }
+              if (removedDevSw && !sessionStorage.getItem('ggtv_sw_cleaned')) {
+                sessionStorage.setItem('ggtv_sw_cleaned', '1');
+                window.location.reload();
+              }
+            }).catch(function () {});
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
-  <body class="bg-[#0A0E14] text-slate-100 antialiased selection:bg-cyan-400/30 selection:text-cyan-100">
-    <div id="root"></div>
+  <body class="bg-[#0A0E14] text-slate-100 antialiased selection:bg-cyan-400/30 selection:text-cyan-100" style="background-color:#0A0E14;color:#F1F5F9;margin:0;min-height:100vh;">
+    <div id="root">
+      <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0A0E14;color:#E2E8F0;font-family:sans-serif;padding:24px;text-align:center;">
+        <div style="font-size:24px;font-weight:700;letter-spacing:0.03em;">Glory<span style="color:#22D3EE;">Graphic</span> TV</div>
+        <div id="ggtv-boot-status" style="margin-top:10px;font-size:14px;color:#94A3B8;">Chargement de l’application TV…</div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

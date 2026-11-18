@@ -50,16 +50,27 @@ async function probeOne(item: ProbeInput): Promise<ProbeResult> {
   try {
     let targetUrl = item.streamUrl || '';
 
-    if (!targetUrl && item.huhuPlayUrl?.startsWith('https://huhu.to/live/play/')) {
-      const resolveRes = await fetch(
-        `https://huhu.to/live/resolve?url=${encodeURIComponent(item.huhuPlayUrl)}`,
-        { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: controller.signal }
-      );
-      if (!resolveRes.ok) {
-        return { id: item.id, status: 'hors_ligne', latencyMs: null, checkedAt };
+    if (!targetUrl && item.huhuPlayUrl) {
+      const idMatch = item.huhuPlayUrl.match(/https:\/\/(?:huhu|kool|oha|www2?\.vavoo)\.to\/live\/play\/([^/]+)/i);
+      if (idMatch?.[1]) {
+        for (const host of ['huhu.to', 'kool.to', 'oha.to', 'www2.vavoo.to']) {
+          try {
+            const resolveRes = await fetch(
+              `https://${host}/live/resolve?url=${encodeURIComponent(`https://${host}/live/play/${idMatch[1]}`)}`,
+              { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: controller.signal }
+            );
+            if (resolveRes.ok) {
+              const data = (await resolveRes.json()) as { url?: string };
+              if (data.url) {
+                targetUrl = data.url;
+                break;
+              }
+            }
+          } catch {
+            // try next portal
+          }
+        }
       }
-      const data = (await resolveRes.json()) as { url?: string };
-      targetUrl = data.url || '';
     }
 
     if (!targetUrl) {

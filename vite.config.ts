@@ -16,7 +16,7 @@ export default defineConfig(() => {
       tailwindcss(),
 
       legacy({
-        targets: ['Chrome >= 70', 'Safari >= 12.1'],
+        targets: ['chrome >= 58', 'safari >= 11', 'firefox >= 60', 'edge >= 79'],
         polyfills: true,
         renderLegacyChunks: true,
       }),
@@ -68,6 +68,8 @@ export default defineConfig(() => {
 
         workbox: {
           cleanupOutdatedCaches: true,
+          skipWaiting: true,
+          clientsClaim: true,
 
           globPatterns: [
             '**/*.{js,css,html,ico,png,svg,woff,woff2}',
@@ -112,8 +114,7 @@ export default defineConfig(() => {
         },
 
         devOptions: {
-          enabled: true,
-          type: 'module',
+          enabled: false,
         },
       }),
     ],
@@ -122,6 +123,11 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(projectRoot, '.'),
       },
+    },
+
+    build: {
+      target: ['es2015', 'chrome58', 'safari11'],
+      cssTarget: ['chrome61', 'safari11'],
     },
 
     server: {

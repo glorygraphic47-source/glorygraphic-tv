@@ -12,7 +12,14 @@ export interface FamelackChannel {
   isGeoBlocked: boolean;
   provider?: 'famelack' | 'huhu';
   huhuPlayUrl?: string;
+  backupHuhuPlayUrls?: string[];
   groupLabel?: string;
+  spokenLang?: string;
+  spokenLangLabel?: string;
+  footCategory?: string;
+  footCategoryLabel?: string;
+  portalName?: string;
+  mirrorCount?: number;
 }
 
 export interface FamelackCountry {
@@ -116,6 +123,81 @@ export async function fetchFamelackChannels(
 
 export async function fetchAllSportsChannels(): Promise<FamelackChannel[]> {
   return getJson<FamelackChannel[]>('categories/sports.json');
+}
+
+export async function fetchAllFamelackChannels(): Promise<FamelackChannel[]> {
+  return getJson<FamelackChannel[]>('categories/all.json');
+}
+
+export function normalizeSearchText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’`-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const COUNTRY_FR_ALIASES: Record<string, string[]> = {
+  fr: ['france', 'francais', 'francaise'],
+  bj: ['benin', 'beninois', 'cotonou', 'porto novo'],
+  ci: ['cote d ivoire', 'cote divoire', 'ivoire', 'abidjan'],
+  sn: ['senegal', 'dakar'],
+  cm: ['cameroun', 'cameroon', 'douala', 'yaounde'],
+  ma: ['maroc', 'morocco', 'rabat', 'casablanca'],
+  dz: ['algerie', 'algeria', 'alger'],
+  tn: ['tunisie', 'tunisia', 'tunis'],
+  cd: ['rdc', 'congo', 'kinshasa'],
+  cg: ['congo', 'brazzaville'],
+  ml: ['mali', 'bamako'],
+  bf: ['burkina', 'burkina faso', 'ouagadougou'],
+  tg: ['togo', 'lome'],
+  ne: ['niger', 'niamey'],
+  gn: ['guinee', 'conakry'],
+  ga: ['gabon', 'libreville'],
+  ng: ['nigeria', 'lagos', 'abuja'],
+  gh: ['ghana', 'accra'],
+  za: ['afrique du sud', 'south africa'],
+  eg: ['egypte', 'egypt', 'caire'],
+  sa: ['arabie saoudite', 'saudi', 'arabia', 'arabe'],
+  qa: ['qatar', 'doha'],
+  ae: ['emirats', 'uae', 'dubai'],
+  gb: ['angleterre', 'royaume uni', 'united kingdom', 'uk', 'england', 'britain'],
+  uk: ['angleterre', 'royaume uni', 'united kingdom', 'uk', 'england'],
+  us: ['etats unis', 'united states', 'usa', 'amerique'],
+  es: ['espagne', 'spain', 'espagnol'],
+  pt: ['portugal', 'portugais'],
+  br: ['bresil', 'brazil', 'bresilien'],
+  it: ['italie', 'italy', 'italien'],
+  de: ['allemagne', 'germany', 'allemand'],
+  be: ['belgique', 'belgium', 'belge'],
+  ch: ['suisse', 'switzerland'],
+  nl: ['pays bas', 'netherlands', 'hollande'],
+  tr: ['turquie', 'turkey', 'turkiye', 'turc'],
+  pl: ['pologne', 'poland'],
+  ro: ['roumanie', 'romania'],
+  ru: ['russie', 'russia'],
+  ar: ['argentine', 'argentina'],
+  ca: ['canada'],
+  au: ['australie', 'australia'],
+};
+
+export function matchesCountryQuery(
+  countryCode: string,
+  normalizedQuery: string,
+  countryNameMap?: Map<string, string>
+): boolean {
+  if (!normalizedQuery) return false;
+  const code = countryCode.toLowerCase();
+  if (code === normalizedQuery) return true;
+  const mappedName = countryNameMap?.get(code);
+  if (mappedName && normalizeSearchText(mappedName).includes(normalizedQuery)) return true;
+  const aliases = COUNTRY_FR_ALIASES[code];
+  if (aliases && aliases.some((a) => a.includes(normalizedQuery) || normalizedQuery.includes(a))) {
+    return true;
+  }
+  return false;
 }
 
 export function flagEmoji(code: string): string {

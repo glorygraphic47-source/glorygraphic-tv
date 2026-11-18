@@ -1,8 +1,13 @@
 import type { CollectedMatch, PortalSource } from '../types/tv';
 export const STREAM_PORTALS: PortalSource[] = [
-  {id:'famelack',name:'Famelack TV',url:'https://famelack.com/tv',description:'Catalogue de chaînes — portail général',searchUrl:()=> 'https://famelack.com/tv'},
-  {id:'huhu',name:'Huhu.to',url:'https://huhu.to/#/channels',description:'Catalogue de chaînes — portail général',searchUrl:()=> 'https://huhu.to/#/channels'},
-  {id:'fctv33',name:'FCTV33',url:'https://www.fctv33go.monster/fr',description:'Portail externe de programmes sportifs',searchUrl:()=> 'https://www.fctv33go.monster/fr'},
+  {id:'huhu',name:'Huhu.to',url:'https://huhu.to/#/channels',description:'Portail principal intégré en direct dans la Zone Foot & TV Sport',searchUrl:()=> 'https://huhu.to/#/channels'},
+  {id:'kool',name:'Kool.to',url:'https://kool.to/#/channels',description:'Miroir IPTV multi-pays connecté automatiquement en secours',searchUrl:()=> 'https://kool.to/#/channels'},
+  {id:'oha',name:'Oha.to',url:'https://oha.to/#/channels',description:'Catalogue IPTV relié en failover sur la Zone Foot 2 000+',searchUrl:()=> 'https://oha.to/#/channels'},
+  {id:'vavoo',name:'Vavoo.to',url:'https://www2.vavoo.to/',description:'Bouquet chaînes sport & football européen relié en secours',searchUrl:()=> 'https://www2.vavoo.to/'},
+  {id:'famelack',name:'Famelack TV',url:'https://famelack.com/tv',description:'Catalogue mondial TV par pays & chaînes sport HLS/YouTube',searchUrl:()=> 'https://famelack.com/tv'},
+  {id:'fctv33',name:'FCTV33',url:'https://www.fctv33go.monster/fr',description:'Portail externe de programmes et directs football',searchUrl:()=> 'https://www.fctv33go.monster/fr'},
+  {id:'ruru',name:'Ruru.to',url:'https://ruru.to',description:'Site partenaire externe football & directs sportifs',searchUrl:()=> 'https://ruru.to'},
+  {id:'iptvorg',name:'iptv-org Sports',url:'https://iptv-org.github.io/',description:'Index mondial de chaînes publiques & sportives classées par langue',searchUrl:()=> 'https://iptv-org.github.io/'},
 ];
 export interface AgentCollectionResult {
  liveMatches: CollectedMatch[]; upcomingMatches: CollectedMatch[]; recentMatches: CollectedMatch[];
