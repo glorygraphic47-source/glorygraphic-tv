@@ -4,7 +4,13 @@ import {
   isValidPublicProxyUrl,
   openProxiedHttpStream,
   type ProxiedStreamResponse,
-} from './vpn-store.ts';
+} from './_lib/vpnStore.js';
+
+const USER_AGENT_PROFILES = [
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+  'VAVOO/2.6',
+  'VLC/3.0.20 LibVLC/3.0.20',
+] as const;
 
 function toProxyUrl(target: string, vpnProxy?: string): string {
   const base = `/api/hls-proxy?url=${encodeURIComponent(target)}`;
@@ -35,6 +41,27 @@ function rewritePlaylist(text: string, baseUrl: string, vpnProxy?: string): stri
       }
     })
     .join('\n');
+}
+
+function classifyMediaResponse(finalUrl: string, contentType: string): {
+  isDefinitelyBinary: boolean;
+  isPlaylistCandidate: boolean;
+} {
+  const isDefinitelyBinary =
+    /\.(ts|m4s|m4a|mp4|aac|mp3|ogg|webm|key)(\?|$)/i.test(finalUrl) ||
+    /video\/(mp2t|m2ts|mp4|webm)|audio\/|application\/octet-stream/i.test(contentType);
+
+  const isExplicitPlaylist =
+    /mpegurl|m3u8/i.test(contentType) || /\.m3u8?(\?|$)/i.test(finalUrl);
+
+  const isPlaylistCandidate =
+    isExplicitPlaylist ||
+    (!isDefinitelyBinary && (/text\/plain/i.test(contentType) || /playlist|manifest/i.test(finalUrl)));
+
+  return {
+    isDefinitelyBinary: isDefinitelyBinary && !isExplicitPlaylist,
+    isPlaylistCandidate,
+  };
 }
 
 async function openProxiedWithRedirects(
@@ -78,6 +105,46 @@ async function readAllText(stream: NodeJS.ReadableStream): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+async function fetchDirectWithRedirects(
+  targetUrl: string,
+  userAgent: string,
+  extraHeaders: Record<string, string>,
+  signal: AbortSignal
+): Promise<{ upstream: Response | null; finalUrl: string; errorStatus?: number; errorText?: string }> {
+  let currentTarget = targetUrl;
+  for (let hop = 0; hop <= 4; hop += 1) {
+    const attempt = await fetch(currentTarget, {
+      headers: {
+        'User-Agent': userAgent,
+        Accept: '*/*',
+        ...extraHeaders,
+      },
+      redirect: 'manual',
+      signal,
+    });
+
+    if (attempt.status >= 300 && attempt.status < 400) {
+      const loc = attempt.headers.get('location');
+      await attempt.body?.cancel().catch(() => {});
+      if (!loc || hop === 4) {
+        return { upstream: null, finalUrl: currentTarget, errorStatus: 502, errorText: 'Trop de redirections sur le flux' };
+      }
+      const nextUrl = new URL(loc, currentTarget);
+      if (
+        (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') ||
+        isPrivateOrBlockedHost(nextUrl.hostname)
+      ) {
+        return { upstream: null, finalUrl: currentTarget, errorStatus: 403, errorText: 'Redirection vers hôte interdit' };
+      }
+      currentTarget = nextUrl.href;
+      continue;
+    }
+
+    return { upstream: attempt, finalUrl: currentTarget };
+  }
+  return { upstream: null, finalUrl: currentTarget, errorStatus: 502, errorText: 'Flux introuvable' };
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -89,7 +156,12 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25000);
+  let idleTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), 15000);
+  const resetIdleTimer = (ms = 22000) => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => controller.abort(), ms);
+  };
+
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let activeProxiedCleanup: (() => void) | undefined;
 
@@ -97,6 +169,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     controller.abort();
     reader?.cancel().catch(() => {});
     activeProxiedCleanup?.();
+    if (idleTimer) clearTimeout(idleTimer);
   });
 
   try {
@@ -143,14 +216,17 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       const rawCt = proxiedRes.headers['content-type'];
       const contentType = Array.isArray(rawCt) ? rawCt[0] || '' : rawCt || '';
       const finalUrl = proxiedRes.finalUrl || target;
-      const isPlaylistHint =
-        /mpegurl|m3u8/i.test(contentType) ||
-        /\.m3u8?(\?|$)/i.test(finalUrl) ||
-        /playlist/i.test(finalUrl);
-      const isDefinitelyBinary =
-        /video\/(mp2t|m2ts|mp4)|octet-stream/i.test(contentType) && !/\.m3u8?(\?|$)/i.test(finalUrl);
+      const { isPlaylistCandidate } = classifyMediaResponse(finalUrl, contentType);
 
-      if (isPlaylistHint || (!isDefinitelyBinary && /text\/plain/i.test(contentType))) {
+      if (req.method === 'HEAD') {
+        proxiedRes.cleanup();
+        res.statusCode = proxiedRes.statusCode === 206 ? 206 : 200;
+        res.setHeader('Content-Type', contentType || 'video/mp2t');
+        res.end();
+        return;
+      }
+
+      if (isPlaylistCandidate) {
         const text = await readAllText(proxiedRes.stream);
         proxiedRes.cleanup();
         if (text.trimStart().startsWith('#EXTM3U')) {
@@ -173,9 +249,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       if (typeof proxiedRes.headers['content-range'] === 'string') {
         res.setHeader('Content-Range', proxiedRes.headers['content-range']);
       }
+      if (typeof proxiedRes.headers['accept-ranges'] === 'string') {
+        res.setHeader('Accept-Ranges', proxiedRes.headers['accept-ranges']);
+      }
 
       await new Promise<void>((resolve, reject) => {
         proxiedRes.stream.on('data', (chunk: Buffer) => {
+          resetIdleTimer(22000);
           if (chunk.length > 0 && !res.writableEnded) {
             res.write(chunk);
           }
@@ -193,42 +273,30 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    // Default direct cloud server fetch with SSRF-checked redirect loop
-    let currentTarget = target;
+    // Default cloud server fetch with SSRF-checked redirect loop & User-Agent retry on 403/406
     let upstream: Response | null = null;
-    for (let hop = 0; hop <= 4; hop += 1) {
-      const attempt = await fetch(currentTarget, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
-          Accept: '*/*',
-          ...extraHeaders,
-        },
-        redirect: 'manual',
-        signal: controller.signal,
-      });
+    let finalUrl = target;
 
-      if (attempt.status >= 300 && attempt.status < 400) {
-        const loc = attempt.headers.get('location');
-        await attempt.body?.cancel().catch(() => {});
-        if (!loc || hop === 4) {
-          res.statusCode = 502;
-          res.end('Trop de redirections sur le flux');
-          return;
-        }
-        const nextUrl = new URL(loc, currentTarget);
-        if (
-          (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') ||
-          isPrivateOrBlockedHost(nextUrl.hostname)
-        ) {
-          res.statusCode = 403;
-          res.end('Redirection vers hôte interdit');
-          return;
-        }
-        currentTarget = nextUrl.href;
+    for (let i = 0; i < USER_AGENT_PROFILES.length; i += 1) {
+      const attempt = await fetchDirectWithRedirects(
+        target,
+        USER_AGENT_PROFILES[i],
+        extraHeaders,
+        controller.signal
+      );
+      if (!attempt.upstream) {
+        res.statusCode = attempt.errorStatus || 502;
+        res.end(attempt.errorText || 'Flux introuvable');
+        return;
+      }
+      upstream = attempt.upstream;
+      finalUrl = attempt.finalUrl;
+
+      if ((upstream.status === 403 || upstream.status === 406) && i < USER_AGENT_PROFILES.length - 1) {
+        await upstream.body?.cancel().catch(() => {});
+        upstream = null;
         continue;
       }
-
-      upstream = attempt;
       break;
     }
 
@@ -239,22 +307,26 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
       res.statusCode = upstream.status;
       res.end(`Erreur flux ${upstream.status}`);
       return;
     }
 
-    const finalUrl = currentTarget;
     const contentType = upstream.headers.get('content-type') || '';
-    const isPlaylistHint =
-      /mpegurl|m3u8/i.test(contentType) ||
-      /\.m3u8?(\?|$)/i.test(finalUrl) ||
-      /playlist/i.test(finalUrl);
+    const { isPlaylistCandidate } = classifyMediaResponse(finalUrl, contentType);
 
-    const isDefinitelyBinary =
-      /video\/(mp2t|m2ts|mp4)|octet-stream/i.test(contentType) && !/\.m3u8?(\?|$)/i.test(finalUrl);
+    if (req.method === 'HEAD') {
+      await upstream.body?.cancel().catch(() => {});
+      res.statusCode = upstream.status === 206 ? 206 : 200;
+      res.setHeader('Content-Type', contentType || 'video/mp2t');
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      res.end();
+      return;
+    }
 
-    if (isPlaylistHint || (!isDefinitelyBinary && /text\/plain/i.test(contentType))) {
+    if (isPlaylistCandidate) {
       const text = await upstream.text();
       if (text.trimStart().startsWith('#EXTM3U')) {
         const rewritten = rewritePlaylist(text, finalUrl);
@@ -273,12 +345,18 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     res.statusCode = upstream.status === 206 ? 206 : 200;
     res.setHeader('Content-Type', contentType || 'video/mp2t');
     res.setHeader('Cache-Control', 'no-store, no-cache');
+    const contentRange = upstream.headers.get('content-range');
+    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const acceptRanges = upstream.headers.get('accept-ranges');
+    if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
 
     if (upstream.body) {
       reader = upstream.body.getReader();
+      resetIdleTimer(22000);
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
+        resetIdleTimer(22000);
         if (value && value.byteLength > 0 && !res.writableEnded) {
           res.write(Buffer.from(value));
         }
@@ -298,6 +376,6 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       res.end();
     }
   } finally {
-    clearTimeout(timer);
+    if (idleTimer) clearTimeout(idleTimer);
   }
 }

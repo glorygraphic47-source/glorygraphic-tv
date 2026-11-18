@@ -96,6 +96,7 @@ export function LiveStreamModal({
   const [activeMirrorIndex, setActiveMirrorIndex] = useState(0);
   const [statusNote, setStatusNote] = useState<string>('');
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [forceYoutubeFallback, setForceYoutubeFallback] = useState(false);
 
   // Only set when VPN is explicitly activated by the user
   const activeVpnProxy = getActiveVpnProxyUrl(vpnSettings);
@@ -170,6 +171,7 @@ export function LiveStreamModal({
       const nextChannel = effectivePlaylist[nextIdx];
       if (nextChannel) {
         setActiveMirrorIndex(0);
+        setForceYoutubeFallback(false);
         setStreamError(null);
         setNeedsUserClick(false);
         onSelectChannelRef.current(nextChannel);
@@ -244,15 +246,16 @@ export function LiveStreamModal({
   streamMirrorsRef.current = streamMirrors;
 
   const youtubeEmbed = useMemo(() => {
-    if (streamMirrors.length > 0) return null; // Prefer live HLS stream whenever available
+    if (streamMirrors.length > 0 && !forceYoutubeFallback) return null; // Prefer live HLS stream whenever available
     if (!effectiveChannel?.sources?.youtube?.[0]) return null;
     return toYouTubeEmbedUrl(effectiveChannel.sources.youtube[0]);
-  }, [effectiveChannel, streamMirrors.length]);
+  }, [effectiveChannel, streamMirrors.length, forceYoutubeFallback]);
 
   // Reset mirror index only when selected channel ID changes
   const effectiveChannelId = effectiveChannel?.nanoid ?? '';
   useEffect(() => {
     setActiveMirrorIndex(0);
+    setForceYoutubeFallback(false);
     setStreamError(null);
     setNeedsUserClick(false);
   }, [effectiveChannelId]);
@@ -289,8 +292,13 @@ export function LiveStreamModal({
       setLoadingStream(true);
       try {
         let playUrl = '';
+        let backupHuhuUrls: string[] = [];
         const serverRelayUrl =
           mirror.type === 'stream' ? buildHlsProxyUrl(mirror.url, activeVpnProxy) : '';
+        const directHttpsBackup =
+          !activeVpnProxy && mirror.type === 'stream' && /^https:\/\//i.test(mirror.url)
+            ? mirror.url
+            : '';
 
         if (mirror.type === 'huhu') {
           setStatusNote(
@@ -301,6 +309,7 @@ export function LiveStreamModal({
           const res = await resolveHuhuStream(mirror.url, activeVpnProxy);
           if (cancelled) return;
           playUrl = res.proxyUrl;
+          backupHuhuUrls = res.backupProxyUrls ?? [];
         } else if (activeVpnProxy) {
           playUrl = buildHlsProxyUrl(mirror.url, activeVpnProxy);
           setStatusNote(`Tunnel VPN actif : ${vpnRelayLabelRef.current}`);
@@ -344,6 +353,11 @@ export function LiveStreamModal({
             );
             return;
           }
+          if (currentCh.sources?.youtube?.[0] && toYouTubeEmbedUrl(currentCh.sources.youtube[0])) {
+            setLoadingStream(false);
+            setForceYoutubeFallback(true);
+            return;
+          }
           failedIdsRef.current.add(currentCh.nanoid);
           const replacement = findSameBroadcastReplacement(
             currentCh,
@@ -360,70 +374,8 @@ export function LiveStreamModal({
           setStreamError(reason);
         };
 
-        const isHlsTarget =
-          /\.m3u8?(\?|$)/i.test(mirror.url) ||
-          playUrl.includes('/api/hls-proxy') ||
-          mirror.type === 'huhu';
-
-        if (isHlsTarget && Hls.isSupported()) {
-          let triedRelayFallback = playUrl === serverRelayUrl;
-
-          const startHls = (targetUrl: string) => {
-            if (hlsRef.current) {
-              hlsRef.current.destroy();
-              hlsRef.current = null;
-            }
-            const hls = new Hls({
-              enableWorker: false, // Smart TV browser compatibility
-              lowLatencyMode: false,
-              backBufferLength: 30,
-              maxBufferLength: 30,
-              manifestLoadingTimeOut: 18000,
-              manifestLoadingMaxRetry: 2,
-              levelLoadingTimeOut: 18000,
-              fragLoadingTimeOut: 20000,
-              fragLoadingMaxRetry: 3,
-            });
-            hlsRef.current = hls;
-
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
-              if (cancelled) return;
-              setLoadingStream(false);
-              attemptPlayVideo();
-            });
-
-            hls.on(Hls.Events.ERROR, (_evt, data) => {
-              if (cancelled || !data.fatal) return;
-              if (
-                data.type === Hls.ErrorTypes.MEDIA_ERROR &&
-                hlsRef.current === hls
-              ) {
-                hls.recoverMediaError();
-                return;
-              }
-              if (!triedRelayFallback && serverRelayUrl && targetUrl !== serverRelayUrl) {
-                triedRelayFallback = true;
-                setStatusNote('Basculement sur le relais sécurisé…');
-                hls.destroy();
-                startHls(serverRelayUrl);
-                return;
-              }
-              hls.destroy();
-              handlePlaybackFailure(
-                currentCh.isGeoBlocked && !activeVpnProxy
-                  ? 'Cette chaîne est restreinte dans la région du serveur. Activez le VPN dans Paramètres pour tester un autre pays.'
-                  : 'Ce flux est temporairement hors ligne ou indisponible.'
-              );
-            });
-
-            hls.loadSource(targetUrl);
-            hls.attachMedia(videoEl);
-          };
-
-          startHls(playUrl);
-        } else {
-          // Native HLS (Safari / Tizen / webOS) or MP4/TS direct
-          videoEl.src = playUrl;
+        const attachNativePlayback = (nativeUrl: string) => {
+          videoEl.src = nativeUrl;
           videoEl.onloadedmetadata = () => {
             if (cancelled) return;
             setLoadingStream(false);
@@ -445,11 +397,125 @@ export function LiveStreamModal({
             }
             handlePlaybackFailure('Lecture impossible sur ce flux.');
           };
+        };
+
+        const isExplicitDirectMedia = /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(mirror.url);
+        const isHlsTarget =
+          !isExplicitDirectMedia &&
+          (/\.m3u8?(\?|$)/i.test(mirror.url) ||
+            playUrl.includes('/api/hls-proxy') ||
+            mirror.type === 'huhu');
+
+        if (isHlsTarget && Hls.isSupported()) {
+          let triedRelayFallback = playUrl === serverRelayUrl;
+          let triedDirectHttpsBackup = false;
+          let triedNativeFallback = false;
+
+          const startHls = (targetUrl: string) => {
+            if (hlsRef.current) {
+              hlsRef.current.destroy();
+              hlsRef.current = null;
+            }
+            const hls = new Hls({
+              enableWorker: false, // Smart TV browser compatibility
+              lowLatencyMode: false,
+              backBufferLength: 30,
+              maxBufferLength: 30,
+              manifestLoadingTimeOut: 18000,
+              manifestLoadingMaxRetry: 2,
+              levelLoadingTimeOut: 18000,
+              fragLoadingTimeOut: 22000,
+              fragLoadingMaxRetry: 3,
+            });
+            hlsRef.current = hls;
+
+            let mediaRecoveryAttempts = 0;
+            let networkRecoveryAttempts = 0;
+
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+              if (cancelled) return;
+              setLoadingStream(false);
+              attemptPlayVideo();
+            });
+
+            hls.on(Hls.Events.ERROR, (_evt, data) => {
+              if (cancelled || !data.fatal) return;
+              if (
+                data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+                hlsRef.current === hls &&
+                mediaRecoveryAttempts < 2
+              ) {
+                mediaRecoveryAttempts += 1;
+                hls.recoverMediaError();
+                return;
+              }
+              if (
+                data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+                hlsRef.current === hls &&
+                !data.response?.code &&
+                networkRecoveryAttempts < 1
+              ) {
+                networkRecoveryAttempts += 1;
+                hls.startLoad();
+                return;
+              }
+              if (backupHuhuUrls.length > 0) {
+                const nextBackup = backupHuhuUrls.shift()!;
+                setStatusNote('Basculement sur portail miroir…');
+                hls.destroy();
+                startHls(nextBackup);
+                return;
+              }
+              if (!triedRelayFallback && serverRelayUrl && targetUrl !== serverRelayUrl) {
+                triedRelayFallback = true;
+                setStatusNote('Basculement sur le relais sécurisé…');
+                hls.destroy();
+                startHls(serverRelayUrl);
+                return;
+              }
+              if (!triedDirectHttpsBackup && directHttpsBackup && targetUrl !== directHttpsBackup) {
+                triedDirectHttpsBackup = true;
+                setStatusNote('Tentative de secours directe…');
+                hls.destroy();
+                startHls(directHttpsBackup);
+                return;
+              }
+              if (
+                !triedNativeFallback &&
+                data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR
+              ) {
+                triedNativeFallback = true;
+                hls.destroy();
+                hlsRef.current = null;
+                attachNativePlayback(targetUrl);
+                return;
+              }
+              hls.destroy();
+              handlePlaybackFailure(
+                currentCh.isGeoBlocked && !activeVpnProxy
+                  ? 'Cette chaîne est restreinte dans la région du serveur. Activez le VPN dans Paramètres pour tester un autre pays.'
+                  : 'Ce flux est temporairement hors ligne ou indisponible.'
+              );
+            });
+
+            hls.loadSource(targetUrl);
+            hls.attachMedia(videoEl);
+          };
+
+          startHls(playUrl);
+        } else {
+          // Native HLS (Safari / Tizen / webOS) or MP4/TS direct
+          attachNativePlayback(playUrl);
         }
       } catch (err) {
         if (cancelled) return;
         if (activeMirrorIndex + 1 < mirrors.length) {
           setActiveMirrorIndex((idx) => idx + 1);
+          return;
+        }
+        if (currentCh.sources?.youtube?.[0] && toYouTubeEmbedUrl(currentCh.sources.youtube[0])) {
+          setLoadingStream(false);
+          setForceYoutubeFallback(true);
           return;
         }
         setLoadingStream(false);
@@ -649,7 +715,12 @@ export function LiveStreamModal({
                   <div className="flex items-center gap-2 flex-wrap justify-center">
                     <button
                       type="button"
-                      onClick={() => setReloadNonce((n) => n + 1)}
+                      onClick={() => {
+                        if (effectiveChannel) failedIdsRef.current.delete(effectiveChannel.nanoid);
+                        setForceYoutubeFallback(false);
+                        setActiveMirrorIndex(0);
+                        setReloadNonce((n) => n + 1);
+                      }}
                       className="min-h-10 px-4 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white flex items-center gap-1.5"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />

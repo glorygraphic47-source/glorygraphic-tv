@@ -340,6 +340,9 @@ function classifyFootCategory(name: string, groupLabel: string): {
 function normalizeDedupKey(name: string, country: string, langCode: string): string {
   const cleaned = name
     .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/['’]/g, '')
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/\([^)]*\)/g, ' ')
     .replace(/\b(fhd|uhd|hd|sd|4k|8k|1080p|720p|480p|raw|backup|vip|h265|hevc|alt|feed|stream|live)\b/gi, ' ')

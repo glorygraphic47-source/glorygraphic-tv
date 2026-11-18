@@ -144,6 +144,7 @@ export async function resolveHuhuStream(
 ): Promise<{
   streamUrl: string;
   proxyUrl: string;
+  backupProxyUrls: string[];
   name: string;
 }> {
   const qs = new URLSearchParams({ url: playUrl });
@@ -152,6 +153,7 @@ export async function resolveHuhuStream(
   const data = (await res.json()) as {
     streamUrl?: string;
     proxyUrl?: string;
+    backupProxyUrls?: string[];
     name?: string;
     error?: string;
   };
@@ -161,6 +163,7 @@ export async function resolveHuhuStream(
   return {
     streamUrl: data.streamUrl,
     proxyUrl: data.proxyUrl,
+    backupProxyUrls: Array.isArray(data.backupProxyUrls) ? data.backupProxyUrls : [],
     name: data.name ?? '',
   };
 }
