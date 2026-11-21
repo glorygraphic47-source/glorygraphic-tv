@@ -146,6 +146,7 @@ export async function resolveHuhuStream(
   proxyUrl: string;
   backupProxyUrls: string[];
   name: string;
+  format: string;
 }> {
   const qs = new URLSearchParams({ url: playUrl });
   if (vpnProxy) qs.set('vpnProxy', vpnProxy);
@@ -155,6 +156,7 @@ export async function resolveHuhuStream(
     proxyUrl?: string;
     backupProxyUrls?: string[];
     name?: string;
+    format?: string;
     error?: string;
   };
   if (!res.ok || !data.proxyUrl || !data.streamUrl) {
@@ -165,5 +167,6 @@ export async function resolveHuhuStream(
     proxyUrl: data.proxyUrl,
     backupProxyUrls: Array.isArray(data.backupProxyUrls) ? data.backupProxyUrls : [],
     name: data.name ?? '',
+    format: data.format ?? 'hls',
   };
 }

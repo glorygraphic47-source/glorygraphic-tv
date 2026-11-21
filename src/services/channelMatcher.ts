@@ -460,8 +460,13 @@ export function normalizeChannelName(name: string): string {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\b(hd|sd|fhd|uhd|4k|720p|1080p|480p|360p)\b/g, '')
-    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/['’]/g, '')
+    .replace(/^\s*[a-z]{2,3}\s*[:|\-]\s*/i, '')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\b(?:uhd|fhd|hd|sd)\s*(\d+)\b/gi, '$1')
+    .replace(/\b(hd|sd|fhd|uhd|4k|8k|720p|1080p|480p|360p|backup|french|francais|fr|tv|hevc|raw)\b/g, ' ')
+    .replace(/[^a-z0-9+]+/g, ' ')
     .trim()
     .replace(/\s+/g, ' ');
 }
@@ -474,22 +479,32 @@ export function findSameBroadcastReplacement(
   match: CollectedMatch | null
 ): FamelackChannel | null {
   if (match) {
-    return (
-      getChannelsForMatch(match, allChannels, healthMap, allChannels.length).find(
-        (c) => c.nanoid !== broken.nanoid && !failedIds.has(c.nanoid)
-      ) ?? null
+    const matchAlt = getChannelsForMatch(match, allChannels, healthMap, allChannels.length).find(
+      (c) => c.nanoid !== broken.nanoid && !failedIds.has(c.nanoid)
     );
+    if (matchAlt) return matchAlt;
   }
 
-  return (
-    allChannels.find(
-      (c) =>
-        c.nanoid !== broken.nanoid &&
-        !failedIds.has(c.nanoid) &&
-        normalizeChannelName(c.name) === normalizeChannelName(broken.name) &&
-        c.country.toLowerCase() === broken.country.toLowerCase() &&
-        (c.huhuPlayUrl || c.sources.streams?.length || c.sources.youtube?.length) &&
-        !(healthMap[c.nanoid]?.status === 'hors_ligne' && Date.now() - healthMap[c.nanoid].checkedAt < 120_000)
-    ) ?? null
-  );
+  const brokenNorm = normalizeChannelName(broken.name);
+  if (!brokenNorm) return null;
+  const brokenCountry = (broken.country || '').toLowerCase();
+
+  const candidates = allChannels.filter((c) => {
+    if (c.nanoid === broken.nanoid || failedIds.has(c.nanoid)) return false;
+    if (!(c.huhuPlayUrl || c.sources.streams?.length || c.sources.youtube?.length)) return false;
+    if (
+      healthMap[c.nanoid]?.status === 'hors_ligne' &&
+      Date.now() - healthMap[c.nanoid].checkedAt < 120_000
+    ) {
+      return false;
+    }
+    return normalizeChannelName(c.name) === brokenNorm;
+  });
+
+  if (candidates.length === 0) return null;
+  // Prefer same country first, otherwise any healthy equivalent channel
+  const sameCountry = brokenCountry
+    ? candidates.find((c) => (c.country || '').toLowerCase() === brokenCountry)
+    : undefined;
+  return sameCountry ?? candidates[0];
 }

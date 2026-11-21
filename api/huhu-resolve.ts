@@ -57,34 +57,42 @@ async function resolveFromPortal(
 }
 
 /**
- * Lightweight probe to verify if a resolved stream URL actually responds (200/206)
+ * Lightweight parallel probe to verify if a resolved stream URL actually responds (200/206)
  * instead of returning an immediate 403/404 from an inactive /sunshine/ edge.
  */
 async function probeResolvedStream(streamUrl: string): Promise<'ok' | 'dead' | 'unknown'> {
+  const isPortalEdge = /\/sunshine\/|:8008\//i.test(streamUrl);
+  const firstUa = isPortalEdge
+    ? 'VAVOO/2.6'
+    : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36';
+  const secondUa = isPortalEdge
+    ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36'
+    : 'VAVOO/2.6';
+
   const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), 1800);
+  const t = setTimeout(() => ctl.abort(), 3200);
   try {
     const r = await fetch(streamUrl, {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+        'User-Agent': firstUa,
         Accept: '*/*',
       },
-      redirect: 'manual',
+      redirect: 'follow',
       signal: ctl.signal,
     });
     await r.body?.cancel().catch(() => {});
-    if (r.status >= 200 && r.status < 400) return 'ok';
+    if (r.status >= 200 && r.status < 300) return 'ok';
     if (r.status === 403 || r.status === 404 || r.status === 410 || r.status === 451) {
-      // Retry quickly with VAVOO UA before declaring dead
       const r2 = await fetch(streamUrl, {
-        headers: { 'User-Agent': 'VAVOO/2.6', Accept: '*/*' },
-        redirect: 'manual',
+        headers: { 'User-Agent': secondUa, Accept: '*/*' },
+        redirect: 'follow',
         signal: ctl.signal,
       });
       await r2.body?.cancel().catch(() => {});
-      if (r2.status >= 200 && r2.status < 400) return 'ok';
+      if (r2.status >= 200 && r2.status < 300) return 'ok';
       return 'dead';
     }
+    if (r.status >= 500) return 'dead';
     return 'unknown';
   } catch {
     return 'unknown';
@@ -144,8 +152,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     );
 
     const candidates: ResolvedPortalCandidate[] = [];
+    const seenCandidateUrls = new Set<string>();
     for (const item of settled) {
-      if (item.status === 'fulfilled' && item.value) {
+      if (item.status === 'fulfilled' && item.value && !seenCandidateUrls.has(item.value.streamUrl)) {
+        seenCandidateUrls.add(item.value.streamUrl);
         candidates.push(item.value);
       }
     }
@@ -163,27 +173,19 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const fallbackUnknown: ResolvedPortalCandidate[] = [];
 
     if (!validVpnProxy) {
-      // Probe unique origin hosts to avoid picking a dead 403 edge if another portal has a working 200 host
-      const checkedHosts = new Map<string, 'ok' | 'dead' | 'unknown'>();
-      for (const cand of candidates) {
-        let hostKey = cand.streamUrl;
-        try {
-          hostKey = new URL(cand.streamUrl).host;
-        } catch {
-          // keep full url
-        }
-        let status = checkedHosts.get(hostKey);
-        if (!status) {
-          status = await probeResolvedStream(cand.streamUrl);
-          checkedHosts.set(hostKey, status);
-        }
+      // Probe EVERY unique token URL in parallel (since kool/oha/vavoo issue distinct /sunshine/ tokens on the same IP)
+      const statuses = await Promise.all(
+        candidates.map((cand) => probeResolvedStream(cand.streamUrl))
+      );
+      candidates.forEach((cand, idx) => {
+        const status = statuses[idx];
         if (status === 'ok') {
           verifiedWorking.push(cand);
           if (!primary) primary = cand;
         } else if (status === 'unknown') {
           fallbackUnknown.push(cand);
         }
-      }
+      });
     } else {
       primary = candidates[0];
     }

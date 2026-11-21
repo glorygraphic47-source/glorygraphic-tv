@@ -10,6 +10,26 @@ declare global {
   }
 }
 
+// Détection Flexbox gap pour vieux navigateurs Smart TV (LG Wisdom / Opera Tablet / WebKit ancien)
+try {
+  const flexProbe = document.createElement('div');
+  flexProbe.style.display = 'flex';
+  flexProbe.style.flexDirection = 'column';
+  flexProbe.style.rowGap = '1px';
+  flexProbe.style.position = 'absolute';
+  flexProbe.style.visibility = 'hidden';
+  flexProbe.appendChild(document.createElement('div'));
+  flexProbe.appendChild(document.createElement('div'));
+  document.body.appendChild(flexProbe);
+  const hasFlexGap = flexProbe.scrollHeight === 1;
+  flexProbe.parentNode?.removeChild(flexProbe);
+  if (!hasFlexGap) {
+    document.documentElement.classList.add('no-flex-gap');
+  }
+} catch {
+  // Ignore on restricted DOM
+}
+
 // Polyfills for older Smart TV WebViews (Samsung Tizen, LG WebOS, Android TV, Silk, Vewd)
 if (!Array.prototype.at) {
   Array.prototype.at = function <T>(this: T[], index: number): T | undefined {

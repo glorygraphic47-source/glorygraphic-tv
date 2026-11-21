@@ -46,6 +46,7 @@ import {
   saveVpnSettings,
   type VpnSettings,
 } from '@/src/services/vpnApi';
+import { ChannelLogo } from '@/src/components/ChannelLogo';
 import { FootChannelsZone } from '@/src/components/FootChannelsZone';
 import { IdentityImage } from '@/src/components/IdentityImage';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
@@ -608,110 +609,132 @@ export default function App() {
   return (
     <div id="top" className="min-h-screen bg-[#070a10] text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black">
       {/* ===== EN-TÊTE DU SITE ===== */}
-      <header className="sticky top-0 z-40 bg-[#070a10]/95 backdrop-blur-md border-b border-white/10 px-4 sm:px-6 min-h-16 py-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-4 flex-wrap">
-          <a
-            href="#top"
-            className="flex items-center gap-3 text-lg font-bold tracking-tight text-white whitespace-nowrap focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none rounded"
-          >
-            <IdentityImage src="/glorygraphic-logo.png" label="GLORY GRAPHIC" className="w-10 h-10 bg-white p-1" />
-            <span>
-              GLORY<span className="text-cyan-400">GRAPHIC</span> TV
-            </span>
-          </a>
+      <header className="sticky top-0 z-40 bg-[#070a10]/95 backdrop-blur-md border-b border-white/10 px-3 sm:px-6 py-2.5">
+        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 lg:gap-4">
+          <div className="flex items-center justify-between gap-4 min-w-0">
+            <a
+              href="#top"
+              className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none rounded"
+            >
+              <IdentityImage src="/glorygraphic-logo.png" label="GLORY GRAPHIC" className="w-9 h-9 sm:w-10 sm:h-10 bg-white p-1" />
+              <span>
+                GLORY<span className="text-cyan-400">GRAPHIC</span> TV
+              </span>
+            </a>
 
-          <nav className="flex items-center gap-1 text-xs font-semibold text-slate-300 overflow-x-auto no-scrollbar max-w-full">
-            <a href="#monde" className="px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap">
+            <nav className="hidden md:flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-300 overflow-x-auto scroll-fluid no-scrollbar">
+              <a href="#monde" className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0">
+                TV Monde
+              </a>
+              <a href="#zone-foot" className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-cyan-300 transition whitespace-nowrap shrink-0">
+                Zone Foot
+              </a>
+              <a href="#sport-tv" className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0">
+                Chaînes Sport
+              </a>
+              <a href="#matchs" className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0">
+                Matchs
+              </a>
+              <a href="#portails" className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0">
+                Sites Foot
+              </a>
+            </nav>
+          </div>
+
+          {/* Contrôles droite : VPN, Guide Smart TV, Installer, Fuseau, Actualiser */}
+          <div className="flex items-center gap-2 overflow-x-auto scroll-fluid no-scrollbar pb-0.5 lg:pb-0 shrink-0">
+            <button
+              type="button"
+              onClick={() => setVpnOpen(true)}
+              className={`min-h-10 px-3 rounded-lg border text-xs font-semibold transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none ${
+                isVpnTunnelActive
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
+                  : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
+                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/25'
+                    : 'bg-[#111722] hover:bg-white/10 border-white/15 text-slate-100'
+              }`}
+              title="Ouvrir les paramètres VPN & choix du pays"
+            >
+              <span className="flex items-center gap-1.5">
+                {isVpnTunnelActive ? (
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" strokeWidth={2.2} />
+                ) : (
+                  <Shield className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+                )}
+                <span>{formatVpnBadgeLabel(vpnSettings)}</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={openGuideTv}
+              className="min-h-10 px-3 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/15 text-xs font-semibold text-slate-100 transition whitespace-nowrap shrink-0"
+              title="Comment utiliser GloryGraphic TV sur votre Smart TV"
+            >
+              <span className="flex items-center gap-1.5">
+                <HelpCircle className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+                <span>Guide TV</span>
+              </span>
+            </button>
+
+            <PWAInstallButton onOpenSmartTVGuide={openGuideTv} />
+
+            {/* Sélecteur de Fuseau Réactif */}
+            <div className="flex items-center gap-1.5 min-h-10 bg-[#111722] border border-white/15 rounded-lg px-2.5 text-xs shrink-0">
+              <Clock className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+              <select
+                value={selectedTimezone}
+                onChange={(e) => handleTimezoneChange(e.target.value)}
+                aria-label="Fuseau horaire"
+                className="bg-transparent text-slate-100 font-mono text-xs outline-none cursor-pointer max-w-[140px] sm:max-w-[200px]"
+              >
+                {SUPPORTED_TIMEZONES.map((tz) => (
+                  <option key={tz.value} value={tz.value} className="bg-slate-900 text-white">
+                    {tz.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void runMultiAgentPipeline()}
+              className="min-h-10 px-3 rounded-lg bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-semibold text-cyan-300 transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+              title="Actualiser immédiatement les programmes"
+            >
+              <span className="flex items-center gap-1.5">
+                <RefreshCw className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                <span className="hidden sm:inline">Actualiser</span>
+              </span>
+            </button>
+          </div>
+
+          {/* Rail de navigation fluide pour smartphone */}
+          <nav className="flex md:hidden items-center gap-1.5 text-xs font-semibold text-slate-200 overflow-x-auto scroll-fluid no-scrollbar pt-0.5">
+            <a href="#monde" className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0">
               TV Monde
             </a>
-            <a href="#zone-foot" className="px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-cyan-300 transition whitespace-nowrap">
-              Zone Foot (2 000+)
+            <a href="#zone-foot" className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-cyan-300 whitespace-nowrap shrink-0">
+              Zone Foot
             </a>
-            <a href="#sport-tv" className="px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap">
+            <a href="#sport-tv" className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0">
               Chaînes Sport
             </a>
-            <a href="#matchs" className="px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap">
-              Matchs en direct
+            <a href="#matchs" className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0">
+              Matchs
             </a>
-            <a href="#portails" className="px-2.5 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap">
+            <a href="#portails" className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0">
               Sites Foot
             </a>
           </nav>
         </div>
-
-        {/* Contrôles droite : Programme, Fuseau, VPN, Smart TV, Installer, Actualiser */}
-        <div className="flex items-center gap-2 flex-wrap">
-          <div className="hidden xl:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-xs font-mono text-emerald-300">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            <span>{agentAudit.activeFeedsCount} flux</span>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setVpnOpen(true)}
-            className={`min-h-10 flex items-center gap-1.5 px-3 rounded-lg border text-xs font-semibold transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none ${
-              isVpnTunnelActive
-                ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
-                : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
-                  ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/25'
-                  : 'bg-[#111722] hover:bg-white/10 border-white/10 text-slate-200'
-            }`}
-            title="Ouvrir les paramètres VPN & choix du pays"
-          >
-            {isVpnTunnelActive ? (
-              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            ) : (
-              <Shield className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            )}
-            <span>{formatVpnBadgeLabel(vpnSettings)}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={openGuideTv}
-            className="min-h-10 flex items-center gap-1.5 px-3 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition whitespace-nowrap shrink-0"
-            title="Comment utiliser GloryGraphic TV sur votre Smart TV"
-          >
-            <HelpCircle className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <span className="hidden sm:inline">Guide Smart TV</span>
-          </button>
-
-          <PWAInstallButton onOpenSmartTVGuide={openGuideTv} />
-
-          {/* Sélecteur de Fuseau Réactif */}
-          <div className="flex items-center gap-1.5 min-h-10 bg-[#111722] border border-white/10 rounded-lg px-2.5 text-xs">
-            <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
-            <select
-              value={selectedTimezone}
-              onChange={(e) => handleTimezoneChange(e.target.value)}
-              aria-label="Fuseau horaire"
-              className="bg-transparent text-slate-200 font-mono text-xs outline-none cursor-pointer max-w-[165px] sm:max-w-none"
-            >
-              {SUPPORTED_TIMEZONES.map((tz) => (
-                <option key={tz.value} value={tz.value} className="bg-slate-900 text-white">
-                  {tz.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => void runMultiAgentPipeline()}
-            className="min-h-10 flex items-center gap-1.5 px-3 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-cyan-300 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-            title="Actualiser immédiatement les programmes"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span className="hidden md:inline">Actualiser l’agent</span>
-          </button>
-        </div>
       </header>
 
-      <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-10 flex-1">
+      <main className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-8 sm:space-y-10 flex-1">
         {/* BARRE DE RECHERCHE RAPIDE (CHAÎNES, PAYS, MATCHS) */}
-        <section className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="relative flex-1 min-w-[260px]">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+        <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 min-w-0">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" strokeWidth={2.2} />
             <input
               type="search"
               value={globalQuery}
@@ -720,107 +743,109 @@ export default function App() {
                 setWorldVisible(PAGE_SIZE);
                 setSportsVisible(SPORT_PAGE_SIZE);
               }}
-              placeholder="Rechercher une chaîne (beIN, Canal+…), un pays (France, Bénin, Maroc…), une équipe ou compétition…"
+              placeholder="Rechercher une chaîne (beIN, Canal+…), un pays (France, Bénin…), un match…"
               aria-label="Recherche globale chaînes, pays et matchs"
-              className="w-full min-h-11 bg-[#0e1422] border border-white/10 focus:border-cyan-400/60 rounded-xl pl-10 pr-4 text-sm text-white placeholder:text-slate-500 outline-none"
+              className="w-full min-h-11 bg-[#0e1422] border border-white/15 focus:border-cyan-400/70 rounded-xl pl-10 pr-4 text-sm text-white placeholder:text-slate-500 outline-none"
             />
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                setUnreadCount(0);
-                setNotifOpen(true);
-              }}
-              className="min-h-11 flex items-center gap-2 px-4 rounded-xl bg-[#0e1422] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-            >
-              <Bell className="w-4 h-4 text-cyan-400" />
+          <button
+            type="button"
+            onClick={() => {
+              setUnreadCount(0);
+              setNotifOpen(true);
+            }}
+            className="min-h-11 px-4 rounded-xl bg-[#0e1422] hover:bg-white/10 border border-white/15 text-xs sm:text-sm font-semibold text-slate-100 transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+          >
+            <span className="flex items-center justify-center gap-2">
+              <Bell className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
               <span>Rappels coup d’envoi</span>
               {unreadCount > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-cyan-400 text-[#0A0E14] text-[10px] font-bold">
                   {unreadCount}
                 </span>
               )}
-            </button>
-          </div>
+            </span>
+          </button>
         </section>
 
         {/* ACCÈS RAPIDE : ZONE FOOT, MATCHS, VPN INTÉGRÉ & SITES RELIÉS */}
-        <section aria-label="Accès rapide" className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <section aria-label="Accès rapide" className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-3.5">
           <a
             href="#zone-foot"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-cyan-400/25 hover:border-cyan-400/60 rounded-xl p-3.5 transition flex flex-col justify-between gap-1"
+            className="bg-[#0e1422] hover:bg-[#141c2f] border border-cyan-400/30 hover:border-cyan-400/60 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
           >
-            <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-              <Radio className="w-3.5 h-3.5 shrink-0" />
-              Zone Chaînes Foot
+            <span className="text-xs font-bold text-cyan-300 flex items-center gap-2">
+              <Radio className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+              <span>Zone Chaînes Foot</span>
             </span>
-            <p className="text-sm font-extrabold text-white">
+            <p className="text-sm sm:text-base font-extrabold text-white">
               {footPoolChannels.length > 0
                 ? `${footPoolChannels.length.toLocaleString('fr-FR')} chaînes uniques`
                 : '2 000+ chaînes par langue'}
             </p>
-            <p className="text-[11px] text-slate-400 truncate">Huhu, Kool, Oha, Vavoo, iptv-org</p>
+            <p className="text-xs text-slate-400 truncate">Huhu, Kool, Oha, Vavoo, iptv-org</p>
           </a>
 
           <a
             href="#matchs"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/10 hover:border-cyan-400/50 rounded-xl p-3.5 transition flex flex-col justify-between gap-1"
+            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/12 hover:border-cyan-400/50 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
           >
-            <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
-              <Trophy className="w-3.5 h-3.5 shrink-0" />
-              Programme Matchs
+            <span className="text-xs font-bold text-amber-300 flex items-center gap-2">
+              <Trophy className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+              <span>Programme Matchs</span>
             </span>
-            <p className="text-sm font-extrabold text-white">
+            <p className="text-sm sm:text-base font-extrabold text-white">
               {liveMatches.length} en direct · {upcomingMatches.length} à venir
             </p>
-            <p className="text-[11px] text-slate-400 truncate">Diffuseurs, stats & YouTube</p>
+            <p className="text-xs text-slate-400 truncate">Diffuseurs, stats & YouTube</p>
           </a>
 
           <button
             type="button"
             onClick={() => setVpnOpen(true)}
-            className={`text-left rounded-xl p-3.5 border transition flex flex-col justify-between gap-1 ${
+            className={`block w-full text-left rounded-xl p-4 border transition ${
               isVpnTunnelActive
                 ? 'bg-emerald-950/35 hover:bg-emerald-950/50 border-emerald-400/50'
-                : 'bg-[#0e1422] hover:bg-[#141c2f] border-white/10 hover:border-cyan-400/50'
+                : 'bg-[#0e1422] hover:bg-[#141c2f] border-white/12 hover:border-cyan-400/50'
             }`}
           >
-            <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
-              {isVpnTunnelActive ? (
-                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Shield className="w-3.5 h-3.5 shrink-0" />
-              )}
-              VPN & IP par Pays
-            </span>
-            <p className="text-sm font-extrabold text-white truncate">
-              {isVpnTunnelActive && vpnSettings.activeRelay
-                ? `${flagEmoji(vpnSettings.activeRelay.countryCode)} ${vpnSettings.activeRelay.countryName}`
-                : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
-                  ? 'VPN Appareil actif'
-                  : 'Désactivé (Mode normal)'}
-            </p>
-            <p className="text-[11px] text-slate-400 truncate">
-              {isVpnTunnelActive && vpnSettings.activeRelay
-                ? `IP : ${vpnSettings.activeRelay.exitIp}`
-                : 'Cliquer pour activer un pays'}
-            </p>
+            <div className="flex flex-col justify-between gap-1.5">
+              <span className="text-xs font-bold text-emerald-300 flex items-center gap-2">
+                {isVpnTunnelActive ? (
+                  <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                ) : (
+                  <Shield className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                )}
+                <span>VPN & IP par Pays</span>
+              </span>
+              <p className="text-sm sm:text-base font-extrabold text-white truncate">
+                {isVpnTunnelActive && vpnSettings.activeRelay
+                  ? `${flagEmoji(vpnSettings.activeRelay.countryCode)} ${vpnSettings.activeRelay.countryName}`
+                  : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
+                    ? 'VPN Appareil actif'
+                    : 'Désactivé (Mode normal)'}
+              </p>
+              <p className="text-xs text-slate-400 truncate">
+                {isVpnTunnelActive && vpnSettings.activeRelay
+                  ? `IP : ${vpnSettings.activeRelay.exitIp}`
+                  : 'Cliquer pour activer un pays'}
+              </p>
+            </div>
           </button>
 
           <a
             href="#portails"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/10 hover:border-cyan-400/50 rounded-xl p-3.5 transition flex flex-col justify-between gap-1"
+            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/12 hover:border-cyan-400/50 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
           >
-            <span className="text-[11px] font-bold uppercase tracking-wider text-cyan-300 flex items-center gap-1.5">
-              <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              Sites de Foot reliés
+            <span className="text-xs font-bold text-cyan-300 flex items-center gap-2">
+              <ExternalLink className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+              <span>Sites de Foot reliés</span>
             </span>
-            <p className="text-sm font-extrabold text-white">
+            <p className="text-sm sm:text-base font-extrabold text-white">
               {STREAM_PORTALS.length} portails connectés
             </p>
-            <p className="text-[11px] text-slate-400 truncate">Huhu, Famelack, FCTV33, Ruru.to…</p>
+            <p className="text-xs text-slate-400 truncate">Huhu, Famelack, FCTV33, Ruru.to…</p>
           </a>
         </section>
 
@@ -911,7 +936,7 @@ export default function App() {
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-3.5">
                 {filteredWorldChannels.slice(0, worldVisible).map((ch) => (
                   <button
                     key={ch.nanoid}
@@ -921,23 +946,26 @@ export default function App() {
                       setPlayingPlaylist(filteredWorldChannels);
                       setPlayingChannel(ch);
                     }}
-                    className="group min-h-12 text-left bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/50 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 transition"
+                    className="group block w-full text-left bg-[#111722] hover:bg-[#172030] border border-white/12 hover:border-cyan-400/60 rounded-xl p-3.5 transition focus-visible:outline-2 focus-visible:outline-cyan-400"
                   >
-                    <div className="min-w-0 flex items-center gap-2.5">
-                      <span className="text-lg shrink-0" aria-hidden="true">
-                        {flagEmoji(ch.country)}
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                        <p className="text-[11px] text-slate-400 truncate">
-                          {countryNameMap.get(ch.country.toLowerCase()) || ch.country.toUpperCase()}
-                          {ch.languages[0] ? ` · ${languageLabel(ch.languages[0])}` : ''}
-                        </p>
+                    <div className="flex items-center justify-between gap-3 w-full">
+                      <div className="min-w-0 flex items-center gap-3 flex-1">
+                        <ChannelLogo name={ch.name} country={ch.country} logo={ch.logo} />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm sm:text-[15px] font-bold text-white truncate leading-snug">
+                            {ch.name}
+                          </p>
+                          <p className="text-xs text-slate-300/85 truncate mt-1">
+                            {countryNameMap.get(ch.country.toLowerCase()) || ch.country.toUpperCase()}
+                            {ch.languages[0] ? ` · ${languageLabel(ch.languages[0])}` : ''}
+                          </p>
+                        </div>
                       </div>
+                      <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-400/15 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition">
+                        <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                        <span>Lire</span>
+                      </span>
                     </div>
-                    <span className="px-2.5 py-1 rounded bg-cyan-400/10 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition">
-                      Lire
-                    </span>
                   </button>
                 ))}
               </div>
@@ -1054,7 +1082,7 @@ export default function App() {
             </div>
           ) : (
             <div className="space-y-3">
-              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-3.5">
                 {filteredSportsChannels.slice(0, sportsVisible).map((ch) => {
                   const health = channelHealth[ch.nanoid];
                   return (
@@ -1066,35 +1094,49 @@ export default function App() {
                         setPlayingPlaylist(filteredSportsChannels);
                         setPlayingChannel(ch);
                       }}
-                      className="group min-h-12 text-left bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/50 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2 transition"
+                      className="group block w-full text-left bg-[#111722] hover:bg-[#172030] border border-white/12 hover:border-cyan-400/60 rounded-xl p-3.5 transition focus-visible:outline-2 focus-visible:outline-cyan-400"
                     >
-                      <div className="min-w-0 flex items-center gap-2.5">
-                        <span className="text-lg shrink-0" aria-hidden="true">
-                          {ch.country ? flagEmoji(ch.country) : '⚽'}
-                        </span>
-                        <div className="min-w-0">
-                          <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                          <p className="text-[11px] text-slate-400 truncate flex items-center gap-1">
-                            <span>{ch.groupLabel || (ch.provider === 'huhu' ? 'Huhu.to' : 'Famelack')}</span>
-                            {health && (
-                              <span
-                                className={
-                                  health.status === 'fluide'
-                                    ? 'text-emerald-300'
+                      <div className="flex items-center justify-between gap-3 w-full">
+                        <div className="min-w-0 flex items-center gap-3 flex-1">
+                          <ChannelLogo
+                            name={ch.name}
+                            country={ch.country}
+                            logo={ch.logo}
+                            category="sport"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <p className="text-sm sm:text-[15px] font-bold text-white truncate leading-snug">
+                              {ch.name}
+                            </p>
+                            <p className="text-xs text-slate-300/85 truncate mt-1">
+                              <span>{ch.groupLabel || (ch.provider === 'huhu' ? 'Huhu.to' : 'Famelack')}</span>
+                              {health && (
+                                <span
+                                  className={
+                                    health.status === 'fluide'
+                                      ? 'text-emerald-300 font-semibold'
+                                      : health.status === 'moyen'
+                                        ? 'text-amber-300 font-semibold'
+                                        : 'text-rose-300 font-semibold'
+                                  }
+                                >
+                                  {' · '}
+                                  <CheckCircle2 className="w-3.5 h-3.5 inline align-text-bottom mr-0.5" strokeWidth={2.2} />
+                                  {health.status === 'fluide'
+                                    ? 'Fluide'
                                     : health.status === 'moyen'
-                                      ? 'text-amber-300'
-                                      : 'text-rose-300'
-                                }
-                              >
-                                · <CheckCircle2 className="w-3 h-3 inline" /> {health.status}
-                              </span>
-                            )}
-                          </p>
+                                      ? 'Moyen'
+                                      : 'Hors ligne'}
+                                </span>
+                              )}
+                            </p>
+                          </div>
                         </div>
+                        <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-400/15 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition">
+                          <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                          <span>Lire</span>
+                        </span>
                       </div>
-                      <span className="px-2.5 py-1 rounded bg-cyan-400/10 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition">
-                        Lire
-                      </span>
                     </button>
                   );
                 })}
@@ -1174,12 +1216,12 @@ export default function App() {
                 ))}
               </div>
 
-              <div className="flex bg-[#0e1422] border border-white/10 rounded-lg p-1 gap-1 flex-wrap">
+              <div className="flex bg-[#0e1422] border border-white/15 rounded-lg p-1 gap-1 overflow-x-auto scroll-fluid no-scrollbar max-w-full">
                 <button
                   type="button"
                   onClick={() => setMatchPhaseTab('all')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                    matchPhaseTab === 'all' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
+                  className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                    matchPhaseTab === 'all' ? 'bg-white/20 text-white' : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   Tous
@@ -1187,22 +1229,21 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMatchPhaseTab('live')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition flex items-center gap-1.5 ${
+                  className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     matchPhaseTab === 'live'
                       ? 'bg-red-500/20 text-red-300 border border-red-500/40'
-                      : 'text-slate-400 hover:text-white'
+                      : 'text-slate-300 hover:text-white'
                   }`}
                 >
-                  <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
                   En direct ({filteredLiveMatches.length})
                 </button>
                 <button
                   type="button"
                   onClick={() => setMatchPhaseTab('upcoming')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                  className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     matchPhaseTab === 'upcoming'
                       ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                      : 'text-slate-400 hover:text-white'
+                      : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   À venir ({filteredUpcomingMatches.length})
@@ -1210,8 +1251,8 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMatchPhaseTab('finished')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
-                    matchPhaseTab === 'finished' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
+                  className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
+                    matchPhaseTab === 'finished' ? 'bg-slate-700 text-white' : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   Terminés ({filteredFinishedMatches.length})
@@ -1219,10 +1260,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setMatchPhaseTab('postponed')}
-                  className={`px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                  className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
                     matchPhaseTab === 'postponed'
                       ? 'bg-amber-600/30 text-amber-200'
-                      : 'text-slate-400 hover:text-white'
+                      : 'text-slate-300 hover:text-white'
                   }`}
                 >
                   Reportés ({filteredPostponedMatches.length})
@@ -1244,7 +1285,7 @@ export default function App() {
             )}
 
           {/* Grille des Cartes de Matchs Réconciliées */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 sm:gap-4">
             {/* 1. EN DIRECT */}
             {(matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
               filteredLiveMatches.map((m) => {

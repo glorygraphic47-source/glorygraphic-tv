@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  ListVideo,
   Loader2,
   Maximize2,
   Minimize2,
@@ -12,23 +13,33 @@ import {
   Power,
   Radio,
   RefreshCw,
+  Search,
   Shield,
   ShieldCheck,
   Tv,
-  Volume2,
   X,
 } from 'lucide-react';
-import { flagEmoji, languageLabel, type FamelackChannel } from '@/src/services/famelackApi';
-import { resolveHuhuStream } from '@/src/services/huhuApi';
-import { findSameBroadcastReplacement, getChannelsForMatch } from '@/src/services/channelMatcher';
+import { ChannelLogo } from '@/src/components/ChannelLogo';
+import { MatchVideoSearch } from '@/src/components/MatchVideoSearch';
+import {
+  findSameBroadcastReplacement,
+  getChannelsForMatch,
+  normalizeChannelName,
+} from '@/src/services/channelMatcher';
+import {
+  flagEmoji,
+  languageLabel,
+  normalizeSearchText,
+  type FamelackChannel,
+} from '@/src/services/famelackApi';
 import { createStreamHealthMonitor } from '@/src/services/fluidityAgent';
+import { fetchHuhuChannels, resolveHuhuStream } from '@/src/services/huhuApi';
 import { STREAM_PORTALS } from '@/src/services/matchAgent';
 import {
   buildHlsProxyUrl,
   getActiveVpnProxyUrl,
   type VpnSettings,
 } from '@/src/services/vpnApi';
-import { MatchVideoSearch } from '@/src/components/MatchVideoSearch';
 import type { ChannelHealth, CollectedMatch } from '@/src/types/tv';
 
 interface LiveStreamModalProps {
@@ -46,22 +57,30 @@ interface LiveStreamModalProps {
   onClose: () => void;
 }
 
+const SIDEBAR_PAGE_SIZE = 80;
+
 function toYouTubeEmbedUrl(raw: string): string | null {
   try {
     const u = new URL(raw);
     if (u.hostname.includes('youtu.be')) {
       const id = u.pathname.replace('/', '');
-      return id ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1&rel=0` : null;
+      return id
+        ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1&rel=0`
+        : null;
     }
     if (u.hostname.includes('youtube.com')) {
       const v = u.searchParams.get('v');
-      if (v) return `https://www.youtube-nocookie.com/embed/${v}?autoplay=1&playsinline=1&rel=0`;
+      if (v) {
+        return `https://www.youtube-nocookie.com/embed/${v}?autoplay=1&playsinline=1&rel=0`;
+      }
       if (u.pathname.startsWith('/embed/')) {
         return `https://www.youtube-nocookie.com${u.pathname}?autoplay=1&playsinline=1&rel=0`;
       }
       if (u.pathname.startsWith('/live/')) {
         const id = u.pathname.replace('/live/', '').split('/')[0];
-        return id ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1&rel=0` : null;
+        return id
+          ? `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&playsinline=1&rel=0`
+          : null;
       }
     }
   } catch {
@@ -87,10 +106,16 @@ export function LiveStreamModal({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const activeItemRef = useRef<HTMLButtonElement>(null);
   const failedIdsRef = useRef<Set<string>>(new Set());
+  const triedHuhuRescueIdsRef = useRef<Set<string>>(new Set());
   const streamMonitorRef = useRef(createStreamHealthMonitor());
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [showFsDrawer, setShowFsDrawer] = useState(false);
+  const [sidebarQuery, setSidebarQuery] = useState('');
+  const [sidebarLimit, setSidebarLimit] = useState(SIDEBAR_PAGE_SIZE);
+
   const [loadingStream, setLoadingStream] = useState(false);
   const [needsUserClick, setNeedsUserClick] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
@@ -99,6 +124,9 @@ export function LiveStreamModal({
   const [statusNote, setStatusNote] = useState<string>('');
   const [reloadNonce, setReloadNonce] = useState(0);
   const [forceYoutubeFallback, setForceYoutubeFallback] = useState(false);
+  const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
+  const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
+  const [hlsModeLabel, setHlsModeLabel] = useState<string>('');
 
   // Only set when VPN is explicitly activated by the user
   const activeVpnProxy = getActiveVpnProxyUrl(vpnSettings);
@@ -116,7 +144,7 @@ export function LiveStreamModal({
     return null;
   }, [channel, match, matchVerifiedChannels]);
 
-  // Effective zapping playlist
+  // Effective zapping playlist (always populated so sidebar YouTube/Vavoo list works everywhere)
   const effectivePlaylist = useMemo(() => {
     if (playlist && playlist.length > 0) return playlist;
     if (match && matchVerifiedChannels.length > 0) return matchVerifiedChannels;
@@ -144,7 +172,43 @@ export function LiveStreamModal({
 
   const canZap = effectivePlaylist.length > 1 && currentPlaylistIndex >= 0;
 
-  // Keep latest non-stream-keyed props in refs so background updates NEVER tear down active video!
+  // Sidebar search & Smart TV-friendly windowing
+  const normalizedSidebarQuery = useMemo(
+    () => normalizeSearchText(sidebarQuery),
+    [sidebarQuery]
+  );
+
+  const filteredPlaylist = useMemo(() => {
+    if (!normalizedSidebarQuery) return effectivePlaylist;
+    return effectivePlaylist.filter(
+      (c) =>
+        normalizeSearchText(c.name).includes(normalizedSidebarQuery) ||
+        normalizeSearchText(c.groupLabel ?? '').includes(normalizedSidebarQuery) ||
+        normalizeSearchText(c.spokenLangLabel ?? '').includes(normalizedSidebarQuery)
+    );
+  }, [effectivePlaylist, normalizedSidebarQuery]);
+
+  // Ensure active channel stays visible in sidebar slice
+  useEffect(() => {
+    if (currentPlaylistIndex >= sidebarLimit) {
+      setSidebarLimit(currentPlaylistIndex + 40);
+    }
+  }, [currentPlaylistIndex, sidebarLimit]);
+
+  useEffect(() => {
+    activeItemRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [effectiveChannel?.nanoid, showFsDrawer]);
+
+  // Reset sidebar search when playlist root changes or modal closes
+  useEffect(() => {
+    if (!channel && !match) {
+      setSidebarQuery('');
+      setSidebarLimit(SIDEBAR_PAGE_SIZE);
+      setShowFsDrawer(false);
+    }
+  }, [channel, match]);
+
+  // Keep latest non-stream-keyed props in refs so background updates NEVER tear down active video
   const allChannelsRef = useRef(allChannels);
   const channelHealthRef = useRef(channelHealth);
   const matchRef = useRef(match);
@@ -165,6 +229,14 @@ export function LiveStreamModal({
     ? `${vpnSettings.activeRelay.countryName} · ${vpnSettings.activeRelay.exitIp}`
     : 'Proxy VPN';
 
+  const selectChannelFromUi = useCallback((nextChannel: FamelackChannel) => {
+    setActiveMirrorIndex(0);
+    setForceYoutubeFallback(false);
+    setStreamError(null);
+    setNeedsUserClick(false);
+    onSelectChannelRef.current(nextChannel);
+  }, []);
+
   const handleZap = useCallback(
     (delta: -1 | 1) => {
       if (!canZap) return;
@@ -172,20 +244,18 @@ export function LiveStreamModal({
       const nextIdx = (currentPlaylistIndex + delta + len) % len;
       const nextChannel = effectivePlaylist[nextIdx];
       if (nextChannel) {
-        setActiveMirrorIndex(0);
-        setForceYoutubeFallback(false);
-        setStreamError(null);
-        setNeedsUserClick(false);
-        onSelectChannelRef.current(nextChannel);
+        selectChannelFromUi(nextChannel);
       }
     },
-    [canZap, effectivePlaylist, currentPlaylistIndex]
+    [canZap, effectivePlaylist, currentPlaylistIndex, selectChannelFromUi]
   );
 
   // Fullscreen tracking
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (!fs) setShowFsDrawer(false);
     };
     document.addEventListener('fullscreenchange', onFsChange);
     return () => document.removeEventListener('fullscreenchange', onFsChange);
@@ -207,6 +277,9 @@ export function LiveStreamModal({
   useEffect(() => {
     if (!channel && !match) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      if (targetTag === 'INPUT' || targetTag === 'SELECT') return;
+
       if (e.key === 'Escape') {
         if (document.fullscreenElement) {
           void document.exitFullscreen?.();
@@ -228,25 +301,39 @@ export function LiveStreamModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [channel, match, canZap, handleZap, onClose]);
 
-  // Candidate mirrors for effectiveChannel (prioritizes pre-verified healthy mirror from fluidityAgent if available)
+  // Candidate mirrors for effectiveChannel
+  // Note: NEVER override a Huhu/Vavoo portal channel with an old ephemeral cached activeSourceUrl from startup probes!
   const streamMirrors = useMemo(() => {
     if (!effectiveChannel) return [];
     const list: Array<{ type: 'huhu' | 'stream'; url: string }> = [];
+    const seen = new Set<string>();
+    const addMirror = (type: 'huhu' | 'stream', url?: string) => {
+      if (!url || seen.has(url)) return;
+      seen.add(url);
+      list.push({ type, url });
+    };
+
     const preferredActive = channelHealthRef.current[effectiveChannel.nanoid]?.activeSourceUrl;
-    if (preferredActive && /^https?:\/\//i.test(preferredActive)) {
+    if (
+      preferredActive &&
+      /^https?:\/\//i.test(preferredActive) &&
+      !/\/sunshine\/|:8008\//i.test(preferredActive) &&
+      !effectiveChannel.huhuPlayUrl
+    ) {
       const isHuhuUrl = /https?:\/\/(?:huhu|kool|oha|www2?\.vavoo)\.to\/live\/play\//i.test(
         preferredActive
       );
-      list.push({ type: isHuhuUrl ? 'huhu' : 'stream', url: preferredActive });
+      addMirror(isHuhuUrl ? 'huhu' : 'stream', preferredActive);
     }
-    if (effectiveChannel.huhuPlayUrl && !list.some((x) => x.url === effectiveChannel.huhuPlayUrl)) {
-      list.push({ type: 'huhu', url: effectiveChannel.huhuPlayUrl });
+
+    if (effectiveChannel.huhuPlayUrl) {
+      addMirror('huhu', effectiveChannel.huhuPlayUrl);
     }
     (effectiveChannel.backupHuhuPlayUrls ?? []).forEach((u) => {
-      if (u && !list.some((x) => x.url === u)) list.push({ type: 'huhu', url: u });
+      addMirror('huhu', u);
     });
     (effectiveChannel.sources?.streams ?? []).forEach((u) => {
-      if (u && !list.some((x) => x.url === u)) list.push({ type: 'stream', url: u });
+      addMirror('stream', u);
     });
     return list;
   }, [effectiveChannel]);
@@ -255,7 +342,7 @@ export function LiveStreamModal({
   streamMirrorsRef.current = streamMirrors;
 
   const youtubeEmbed = useMemo(() => {
-    if (streamMirrors.length > 0 && !forceYoutubeFallback) return null; // Prefer live HLS stream whenever available
+    if (streamMirrors.length > 0 && !forceYoutubeFallback) return null;
     if (!effectiveChannel?.sources?.youtube?.[0]) return null;
     return toYouTubeEmbedUrl(effectiveChannel.sources.youtube[0]);
   }, [effectiveChannel, streamMirrors.length, forceYoutubeFallback]);
@@ -270,18 +357,42 @@ export function LiveStreamModal({
     setForceYoutubeFallback(false);
     setStreamError(null);
     setNeedsUserClick(false);
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setHlsModeLabel('');
   }, [effectiveChannelId]);
 
-  // Playback lifecycle: strictly keyed on primitive identifiers so unrelated re-renders never interrupt video!
+  // Playback lifecycle: strictly keyed on primitive identifiers so background updates never interrupt video
   useEffect(() => {
+    const resetVideoElement = () => {
+      const v = videoRef.current;
+      if (!v) return;
+      v.onloadedmetadata = null;
+      v.oncanplay = null;
+      v.onplaying = null;
+      v.onerror = null;
+      v.pause();
+      v.removeAttribute('src');
+      try {
+        v.load();
+      } catch {
+        // Ignore load errors on older TV WebViews
+      }
+    };
+
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
+    resetVideoElement();
+
     setResolvedUrl(null);
     setStreamError(null);
     setNeedsUserClick(false);
     setStatusNote('');
+    setHlsLevels([]);
+    setSelectedHlsLevel(-1);
+    setHlsModeLabel('');
 
     const currentCh = effectiveChannelRef.current;
     const mirrors = streamMirrorsRef.current;
@@ -300,10 +411,84 @@ export function LiveStreamModal({
     let cancelled = false;
     const mirror = mirrors[activeMirrorIndex] ?? mirrors[0];
 
+    const handlePlaybackFailure = async (reason: string) => {
+      if (cancelled) return;
+      if (activeMirrorIndex + 1 < mirrors.length) {
+        setActiveMirrorIndex((idx) => idx + 1);
+        return;
+      }
+      if (activeVpnProxy) {
+        setLoadingStream(false);
+        setStreamError(
+          'Le serveur VPN sélectionné ne répond pas sur ce flux. Coupez le VPN pour lire normalement ou choisissez un autre pays.'
+        );
+        return;
+      }
+      if (currentCh.sources?.youtube?.[0] && toYouTubeEmbedUrl(currentCh.sources.youtube[0])) {
+        setLoadingStream(false);
+        setForceYoutubeFallback(true);
+        return;
+      }
+      failedIdsRef.current.add(currentCh.nanoid);
+      const replacement = findSameBroadcastReplacement(
+        currentCh,
+        allChannelsRef.current,
+        failedIdsRef.current,
+        channelHealthRef.current,
+        matchRef.current
+      );
+      if (replacement) {
+        onSelectChannelRef.current(replacement);
+        return;
+      }
+
+      const brokenNorm = normalizeChannelName(currentCh.name);
+      if (brokenNorm && !triedHuhuRescueIdsRef.current.has(currentCh.nanoid)) {
+        triedHuhuRescueIdsRef.current.add(currentCh.nanoid);
+        setStatusNote('Recherche d’un flux miroir actif…');
+        try {
+          const { channels: candidates } = await fetchHuhuChannels({ search: brokenNorm });
+          if (cancelled) return;
+          const exactRescue = candidates.find(
+            (c) =>
+              c.nanoid !== currentCh.nanoid &&
+              !failedIdsRef.current.has(c.nanoid) &&
+              Boolean(c.huhuPlayUrl || c.sources.streams?.length) &&
+              normalizeChannelName(c.name) === brokenNorm
+          );
+          const looseTokens = brokenNorm.split(' ').filter((t) => t.length >= 2);
+          const looseRescue =
+            exactRescue ??
+            candidates.find((c) => {
+              if (
+                c.nanoid === currentCh.nanoid ||
+                failedIdsRef.current.has(c.nanoid) ||
+                !(c.huhuPlayUrl || c.sources.streams?.length)
+              ) {
+                return false;
+              }
+              const candNorm = normalizeChannelName(c.name);
+              return looseTokens.length > 0 && looseTokens.every((t) => candNorm.includes(t));
+            });
+          if (looseRescue) {
+            onSelectChannelRef.current(looseRescue);
+            return;
+          }
+        } catch {
+          // Ignore network errors from dynamic rescue lookup
+        }
+        if (cancelled) return;
+      }
+
+      setLoadingStream(false);
+      setStreamError(reason);
+    };
+
     const resolveAndPlay = async () => {
       setLoadingStream(true);
       try {
         let playUrl = '';
+        let resolvedFormat = 'hls';
         let backupHuhuUrls: string[] = [];
         const serverRelayUrl =
           mirror.type === 'stream' ? buildHlsProxyUrl(mirror.url, activeVpnProxy) : '';
@@ -314,13 +499,12 @@ export function LiveStreamModal({
 
         if (mirror.type === 'huhu') {
           setStatusNote(
-            activeVpnProxy
-              ? `Tunnel VPN actif : ${vpnRelayLabelRef.current}`
-              : 'Lecture Box TV (Relais sécurisé)'
+            activeVpnProxy ? `Tunnel VPN actif : ${vpnRelayLabelRef.current}` : ''
           );
           const res = await resolveHuhuStream(mirror.url, activeVpnProxy);
           if (cancelled) return;
           playUrl = res.proxyUrl;
+          resolvedFormat = res.format || 'hls';
           backupHuhuUrls = res.backupProxyUrls ?? [];
         } else if (activeVpnProxy) {
           playUrl = buildHlsProxyUrl(mirror.url, activeVpnProxy);
@@ -329,9 +513,8 @@ export function LiveStreamModal({
           playUrl = mirror.url;
           setStatusNote('VPN Appareil actif');
         } else {
-          // Normal TV Box mode: ALWAYS route through the app's secure server HLS relay (no browser CORS failures!)
           playUrl = serverRelayUrl;
-          setStatusNote('Lecture Box TV (Relais sécurisé)');
+          setStatusNote('');
         }
 
         if (cancelled) return;
@@ -351,41 +534,7 @@ export function LiveStreamModal({
           });
         };
 
-        const handlePlaybackFailure = (reason: string) => {
-          if (cancelled) return;
-          if (activeMirrorIndex + 1 < mirrors.length) {
-            setActiveMirrorIndex((idx) => idx + 1);
-            return;
-          }
-          // When user explicitly activated VPN and proxy failed, let them immediately switch/disable VPN
-          if (activeVpnProxy) {
-            setLoadingStream(false);
-            setStreamError(
-              'Le serveur VPN sélectionné ne répond pas sur ce flux. Coupez le VPN pour lire normalement ou choisissez un autre pays.'
-            );
-            return;
-          }
-          if (currentCh.sources?.youtube?.[0] && toYouTubeEmbedUrl(currentCh.sources.youtube[0])) {
-            setLoadingStream(false);
-            setForceYoutubeFallback(true);
-            return;
-          }
-          failedIdsRef.current.add(currentCh.nanoid);
-          const replacement = findSameBroadcastReplacement(
-            currentCh,
-            allChannelsRef.current,
-            failedIdsRef.current,
-            channelHealthRef.current,
-            matchRef.current
-          );
-          if (replacement) {
-            onSelectChannelRef.current(replacement);
-            return;
-          }
-          setLoadingStream(false);
-          setStreamError(reason);
-        };
-
+        let triedDirectNative = false;
         const attachNativePlayback = (nativeUrl: string) => {
           videoEl.src = nativeUrl;
           videoEl.onloadedmetadata = () => {
@@ -397,6 +546,11 @@ export function LiveStreamModal({
             if (cancelled) return;
             setLoadingStream(false);
           };
+          videoEl.onplaying = () => {
+            if (cancelled) return;
+            setLoadingStream(false);
+            setNeedsUserClick(false);
+          };
           videoEl.onerror = () => {
             if (cancelled) return;
             if (
@@ -407,16 +561,34 @@ export function LiveStreamModal({
               videoEl.src = serverRelayUrl;
               return;
             }
-            handlePlaybackFailure('Lecture impossible sur ce flux.');
+            if (
+              !triedDirectNative &&
+              directHttpsBackup &&
+              videoEl.src !== new URL(directHttpsBackup, window.location.href).href
+            ) {
+              triedDirectNative = true;
+              setStatusNote('Tentative de secours directe…');
+              videoEl.src = directHttpsBackup;
+              return;
+            }
+            void handlePlaybackFailure('Lecture impossible sur ce flux.');
           };
         };
 
-        const isExplicitDirectMedia = /\.(mp4|webm|ogg|mp3|aac)(\?|$)/i.test(mirror.url);
+        const isExplicitDirectMedia =
+          /\.(mp4|webm|ogg|mp3|aac|ts)(\?|$)/i.test(mirror.url) ||
+          (mirror.type === 'huhu' && resolvedFormat !== 'hls' && resolvedFormat !== 'm3u8');
         const isHlsTarget =
           !isExplicitDirectMedia &&
           (/\.m3u8?(\?|$)/i.test(mirror.url) ||
+            /\/(hls|live|manifest|playlist)\b|\.isml/i.test(mirror.url) ||
             playUrl.includes('/api/hls-proxy') ||
             mirror.type === 'huhu');
+
+        const canPlayNativeHls = Boolean(
+          videoEl.canPlayType('application/vnd.apple.mpegurl') ||
+            videoEl.canPlayType('application/x-mpegURL')
+        );
 
         if (isHlsTarget && Hls.isSupported()) {
           let triedRelayFallback = playUrl === serverRelayUrl;
@@ -429,14 +601,19 @@ export function LiveStreamModal({
               hlsRef.current = null;
             }
             const hls = new Hls({
-              enableWorker: false, // Smart TV browser compatibility
+              enableWorker: false, // Smart TV / Opera Tablet compatibility
               lowLatencyMode: false,
+              startFragPrefetch: true,
               backBufferLength: 30,
               maxBufferLength: 30,
-              manifestLoadingTimeOut: 18000,
-              manifestLoadingMaxRetry: 2,
-              levelLoadingTimeOut: 18000,
-              fragLoadingTimeOut: 22000,
+              maxMaxBufferLength: 60,
+              maxBufferHole: 0.5,
+              nudgeMaxRetry: 5,
+              manifestLoadingTimeOut: 9000,
+              manifestLoadingMaxRetry: 1,
+              levelLoadingTimeOut: 12000,
+              levelLoadingMaxRetry: 2,
+              fragLoadingTimeOut: 18000,
               fragLoadingMaxRetry: 3,
             });
             hlsRef.current = hls;
@@ -444,8 +621,25 @@ export function LiveStreamModal({
             let mediaRecoveryAttempts = 0;
             let networkRecoveryAttempts = 0;
 
-            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            videoEl.onplaying = () => {
               if (cancelled) return;
+              setLoadingStream(false);
+              setNeedsUserClick(false);
+            };
+
+            hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+              if (cancelled) return;
+              const levels = (data?.levels ?? []).map((lvl, idx) => ({
+                index: idx,
+                label: lvl.height
+                  ? `${lvl.height}p`
+                  : lvl.bitrate
+                    ? `${Math.round(lvl.bitrate / 1000)}k`
+                    : `Flux ${idx + 1}`,
+              }));
+              setHlsLevels(levels);
+              setSelectedHlsLevel(-1);
+              setHlsModeLabel(levels.length > 1 ? 'HLS Adaptatif' : 'HLS');
               setLoadingStream(false);
               attemptPlayVideo();
             });
@@ -501,16 +695,17 @@ export function LiveStreamModal({
               }
               if (
                 !triedNativeFallback &&
-                data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR
+                (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR || canPlayNativeHls)
               ) {
                 triedNativeFallback = true;
                 hls.destroy();
                 hlsRef.current = null;
+                setHlsModeLabel(canPlayNativeHls ? 'HLS Natif' : '');
                 attachNativePlayback(targetUrl);
                 return;
               }
               hls.destroy();
-              handlePlaybackFailure(
+              void handlePlaybackFailure(
                 currentCh.isGeoBlocked && !activeVpnProxy
                   ? 'Cette chaîne est restreinte dans la région du serveur. Activez le VPN dans Paramètres pour tester un autre pays.'
                   : 'Ce flux est temporairement hors ligne ou indisponible.'
@@ -523,22 +718,12 @@ export function LiveStreamModal({
 
           startHls(playUrl);
         } else {
-          // Native HLS (Safari / Tizen / webOS) or MP4/TS direct
+          setHlsModeLabel(isHlsTarget && canPlayNativeHls ? 'HLS Natif' : isHlsTarget ? 'HLS' : '');
           attachNativePlayback(playUrl);
         }
       } catch (err) {
         if (cancelled) return;
-        if (activeMirrorIndex + 1 < mirrors.length) {
-          setActiveMirrorIndex((idx) => idx + 1);
-          return;
-        }
-        if (currentCh.sources?.youtube?.[0] && toYouTubeEmbedUrl(currentCh.sources.youtube[0])) {
-          setLoadingStream(false);
-          setForceYoutubeFallback(true);
-          return;
-        }
-        setLoadingStream(false);
-        setStreamError(
+        void handlePlaybackFailure(
           err instanceof Error ? err.message : 'Impossible de charger ce flux en direct.'
         );
       }
@@ -552,6 +737,7 @@ export function LiveStreamModal({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      resetVideoElement();
     };
   }, [effectiveChannelId, youtubeEmbed, activeMirrorIndex, activeVpnProxy, isDeviceVpn, reloadNonce]);
 
@@ -580,339 +766,568 @@ export function LiveStreamModal({
       : vpnSettings?.enabled && vpnSettings.mode === 'custom_proxy' && vpnSettings.activeRelay
         ? `${flagEmoji(vpnSettings.activeRelay.countryCode)} Proxy · ${vpnSettings.activeRelay.exitIp}`
         : isDeviceVpn
-          ? '🛡️ VPN Appareil'
+          ? 'VPN Appareil'
           : 'VPN (Inactif)';
+
+  const visibleSidebarChannels = filteredPlaylist.slice(0, sidebarLimit);
+
+  const renderChannelRow = (item: FamelackChannel) => {
+    const isActive = effectiveChannel?.nanoid === item.nanoid;
+    const h = channelHealth[item.nanoid];
+    return (
+      <button
+        key={item.nanoid}
+        ref={isActive ? activeItemRef : undefined}
+        type="button"
+        onClick={() => selectChannelFromUi(item)}
+        className={`block w-full text-left rounded-lg p-2 border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+          isActive
+            ? 'bg-cyan-400/15 border-cyan-400/65 text-white'
+            : 'bg-[#111827] hover:bg-[#172135] border-white/10 text-slate-200'
+        }`}
+      >
+        <div className="flex items-center gap-2.5 w-full min-w-0">
+          <ChannelLogo
+            name={item.name}
+            country={item.country}
+            logo={item.logo}
+            category={item.footCategory}
+          />
+          <div className="min-w-0 flex-1">
+            <p className="text-xs sm:text-[13px] font-bold truncate leading-snug text-white">
+              {item.name}
+            </p>
+            <p className="text-[11px] text-slate-400 truncate mt-0.5">
+              {item.spokenLangLabel ||
+                (item.country ? item.country.toUpperCase() : item.groupLabel || 'Direct')}
+              {item.portalName ? ` · ${item.portalName}` : ''}
+              {h?.status === 'fluide' ? ' · Fluide' : h?.status === 'hors_ligne' ? ' · Hors ligne' : ''}
+            </p>
+          </div>
+          {isActive ? (
+            <span className="px-2 py-0.5 rounded bg-cyan-400 text-[#0A0E14] text-[10px] font-extrabold shrink-0">
+              En direct
+            </span>
+          ) : (
+            <Play className="w-4 h-4 text-cyan-300/75 shrink-0" strokeWidth={2.2} />
+          )}
+        </div>
+      </button>
+    );
+  };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-1.5 sm:p-3 lg:p-4"
       role="dialog"
       aria-modal="true"
       aria-label={modalTitle}
     >
       <div
         ref={containerRef}
-        className="relative w-full max-w-5xl max-h-[95vh] bg-[#0c121e] border border-white/15 rounded-2xl overflow-hidden flex flex-col shadow-2xl"
+        className={`relative w-full bg-[#090d16] overflow-hidden flex flex-col shadow-2xl ${
+          isFullscreen
+            ? 'h-screen max-h-screen max-w-none rounded-none border-0'
+            : 'max-w-[1400px] h-[94vh] max-h-[94vh] border border-white/15 rounded-xl'
+        }`}
       >
-        {/* BARRE DE CONTRÔLE SUPÉRIEURE */}
-        <div className="flex items-center justify-between bg-white/[0.04] border-b border-white/10 px-3 sm:px-4 py-2.5 gap-2 flex-wrap">
-          <div className="min-w-0 flex items-center gap-2.5 flex-1">
-            <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
-            <div className="min-w-0">
-              <h3 className="text-sm font-extrabold text-white truncate">{modalTitle}</h3>
-              <p className="text-[11px] text-cyan-300 font-mono truncate">{modalSubtitle}</p>
+        {/* EN-TÊTE COMPACT (masqué en plein écran pour libérer 100% de la surface vidéo) */}
+        {!isFullscreen && (
+          <div className="shrink-0 flex items-center justify-between bg-white/[0.04] border-b border-white/10 px-3 sm:px-4 py-2 gap-2 flex-wrap">
+            <div className="min-w-0 flex items-center gap-2.5 flex-1">
+              {effectiveChannel ? (
+                <ChannelLogo
+                  name={effectiveChannel.name}
+                  country={effectiveChannel.country}
+                  logo={effectiveChannel.logo}
+                  category={effectiveChannel.footCategory}
+                />
+              ) : (
+                <span className="w-2.5 h-2.5 rounded-full bg-red-500 animate-pulse shrink-0" />
+              )}
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm sm:text-base font-extrabold text-white truncate">
+                  {modalTitle}
+                </h3>
+                <p className="text-[11px] sm:text-xs text-cyan-300 font-mono truncate">
+                  {modalSubtitle}
+                </p>
+              </div>
             </div>
-          </div>
 
-          {/* Contrôles droite : VPN, Zapping juste avant Plein écran, Plein écran, Fermer */}
-          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-            {onOpenVpnSettings && (
+            <div className="flex items-center gap-2 flex-wrap shrink-0">
+              {onOpenVpnSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenVpnSettings}
+                  className={`min-h-9 px-2.5 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                    activeVpnProxy
+                      ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
+                      : 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
+                  }`}
+                  title="Configurer et activer manuellement le VPN par pays"
+                >
+                  <span className="flex items-center gap-1.5">
+                    {activeVpnProxy ? (
+                      <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" strokeWidth={2.2} />
+                    ) : (
+                      <Shield className="w-4 h-4 text-slate-300 shrink-0" strokeWidth={2.2} />
+                    )}
+                    <span>{vpnButtonLabel}</span>
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={onOpenVpnSettings}
-                className={`min-h-9 px-2.5 rounded-lg border text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                  activeVpnProxy
-                    ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
-                    : 'bg-white/5 border-white/10 text-slate-200 hover:bg-white/10'
-                }`}
-                title="Configurer et activer manuellement le VPN par pays"
+                onClick={() => void toggleFullscreen()}
+                className="min-h-9 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-white"
+                title="Grand format / Plein écran"
               >
-                {activeVpnProxy ? (
-                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                ) : (
-                  <Shield className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                )}
-                <span>{vpnButtonLabel}</span>
-              </button>
-            )}
-
-            {/* BOUTONS DE DÉFILEMENT DES CHAÎNES JUSTE AVANT PLEIN ÉCRAN */}
-            {canZap && (
-              <div
-                className="flex items-center bg-[#111722] border border-white/15 rounded-lg overflow-hidden"
-                aria-label="Défilement des chaînes"
-              >
-                <button
-                  type="button"
-                  onClick={() => handleZap(-1)}
-                  className="min-h-9 px-2.5 flex items-center gap-1 text-xs font-bold text-slate-100 hover:bg-cyan-400 hover:text-[#0A0E14] transition-colors"
-                  title="Chaîne précédente (Ch-)"
-                >
-                  <ChevronLeft className="w-4 h-4 shrink-0" />
-                  <span>Préc.</span>
-                </button>
-                <span className="px-2 text-[11px] font-mono-tabular text-cyan-300 border-x border-white/10 whitespace-nowrap">
-                  {currentPlaylistIndex + 1}/{effectivePlaylist.length}
+                <span className="flex items-center gap-1.5">
+                  <Maximize2 className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                  <span>Plein écran</span>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => handleZap(1)}
-                  className="min-h-9 px-2.5 flex items-center gap-1 text-xs font-bold text-slate-100 hover:bg-cyan-400 hover:text-[#0A0E14] transition-colors"
-                  title="Chaîne suivante (Ch+)"
-                >
-                  <span>Suiv.</span>
-                  <ChevronRight className="w-4 h-4 shrink-0" />
-                </button>
-              </div>
-            )}
+              </button>
 
-            <button
-              type="button"
-              onClick={() => void toggleFullscreen()}
-              className="min-h-9 px-3 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold transition-colors flex items-center gap-1.5 whitespace-nowrap"
-              title="Plein écran"
-            >
-              {isFullscreen ? (
-                <Minimize2 className="w-3.5 h-3.5 shrink-0" />
-              ) : (
-                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
-              )}
-              <span>{isFullscreen ? 'Quitter' : 'Plein écran'}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Fermer le lecteur"
-              className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Fermer le lecteur"
+                className="w-9 h-9 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 hover:text-white transition-colors shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400"
+              >
+                <span className="flex items-center justify-center w-full h-full">
+                  <X className="w-4 h-4" strokeWidth={2.2} />
+                </span>
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
-        {/* ZONE VIDÉO PRINCIPALE */}
-        <div className="relative w-full aspect-video bg-black flex items-center justify-center overflow-hidden">
-          {youtubeEmbed ? (
-            <iframe
-              src={youtubeEmbed}
-              title={modalTitle}
-              className="w-full h-full border-0"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowFullScreen
-            />
-          ) : effectiveChannel ? (
-            <>
-              <video
-                ref={videoRef}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain bg-black"
-              />
+        {/* CORPS SPLIT STYLE YOUTUBE / HUHU.TO / VAVOO : LECTEUR À GAUCHE + LISTE DES CHAÎNES À DROITE */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          {/* COLONNE GAUCHE : LECTEUR VIDÉO + BARRE D'INFOS/SERVEURS EN DESSOUS */}
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#060910]">
+            {/* ZONE VIDÉO PRINCIPALE (avec barre Préc./Suiv. persistante en fondu, active aussi en Plein écran) */}
+            <div className="relative flex-1 min-h-[210px] sm:min-h-[300px] bg-black flex items-center justify-center overflow-hidden">
+              {youtubeEmbed ? (
+                <iframe
+                  src={youtubeEmbed}
+                  title={modalTitle}
+                  className="w-full h-full border-0"
+                  referrerPolicy="strict-origin-when-cross-origin"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                  allowFullScreen
+                />
+              ) : effectiveChannel ? (
+                <>
+                  <video
+                    ref={videoRef}
+                    controls
+                    autoPlay
+                    playsInline
+                    x-webkit-airplay="allow"
+                    className="w-full h-full object-contain bg-black"
+                  />
 
-              {needsUserClick && !loadingStream && !streamError && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNeedsUserClick(false);
-                    videoRef.current?.play().catch(() => {});
-                  }}
-                  className="absolute z-10 px-5 py-3 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] font-bold text-sm flex items-center gap-2 shadow-2xl"
-                >
-                  <Play className="w-5 h-5 fill-current" />
-                  <span>Démarrer la lecture</span>
-                </button>
-              )}
-
-              {loadingStream && !streamError && (
-                <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center gap-2.5 px-4 text-center pointer-events-none">
-                  <Loader2 className="w-8 h-8 animate-spin text-cyan-400" />
-                  <p className="text-sm font-semibold text-white">
-                    Chargement de {effectiveChannel.name}…
-                  </p>
-                  {statusNote && (
-                    <p className="text-xs text-cyan-300 font-mono">{statusNote}</p>
-                  )}
-                </div>
-              )}
-
-              {streamError && (
-                <div className="absolute inset-0 bg-[#0A0E14]/95 flex flex-col items-center justify-center gap-3 px-6 text-center">
-                  <AlertTriangle className="w-9 h-9 text-amber-400" />
-                  <p className="text-sm font-bold text-white max-w-md">{streamError}</p>
-                  <div className="flex items-center gap-2 flex-wrap justify-center">
+                  {needsUserClick && !loadingStream && !streamError && (
                     <button
                       type="button"
                       onClick={() => {
-                        if (effectiveChannel) failedIdsRef.current.delete(effectiveChannel.nanoid);
-                        setForceYoutubeFallback(false);
-                        setActiveMirrorIndex(0);
-                        setReloadNonce((n) => n + 1);
+                        setNeedsUserClick(false);
+                        videoRef.current?.play().catch(() => {});
                       }}
-                      className="min-h-10 px-4 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white flex items-center gap-1.5"
+                      className="absolute z-20 px-5 py-3 rounded-xl bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] font-bold text-sm shadow-2xl"
                     >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      Réessayer
+                      <span className="flex items-center gap-2">
+                        <Play className="w-5 h-5 fill-current shrink-0" />
+                        <span>Démarrer la lecture</span>
+                      </span>
                     </button>
-                    {activeVpnProxy && onDisableVpn && (
-                      <button
-                        type="button"
-                        onClick={onDisableVpn}
-                        className="min-h-10 px-4 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-xs font-bold text-rose-200 flex items-center gap-1.5"
-                      >
-                        <Power className="w-3.5 h-3.5" />
-                        Couper le VPN & lire normalement
-                      </button>
-                    )}
-                    {onOpenVpnSettings && (
-                      <button
-                        type="button"
-                        onClick={onOpenVpnSettings}
-                        className="min-h-10 px-4 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-[#0A0E14] text-xs font-bold flex items-center gap-1.5"
-                      >
-                        <Shield className="w-3.5 h-3.5" />
-                        {activeVpnProxy ? 'Changer pays VPN' : 'Activer VPN par pays'}
-                      </button>
-                    )}
+                  )}
+
+                  {loadingStream && !streamError && (
+                    <div className="absolute inset-0 bg-black/75 flex flex-col items-center justify-center gap-2.5 px-4 text-center pointer-events-none z-10">
+                      <Loader2 className="w-8 h-8 animate-spin text-cyan-400" />
+                      <p className="text-sm font-semibold text-white">
+                        Chargement de {effectiveChannel.name}…
+                      </p>
+                      {statusNote && (
+                        <p className="text-xs text-cyan-300 font-mono">{statusNote}</p>
+                      )}
+                    </div>
+                  )}
+
+                  {streamError && (
+                    <div className="absolute inset-0 z-20 bg-[#0A0E14]/95 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                      <AlertTriangle className="w-9 h-9 text-amber-400" />
+                      <p className="text-sm font-bold text-white max-w-md">{streamError}</p>
+                      <div className="flex items-center gap-2 flex-wrap justify-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (effectiveChannel) {
+                              failedIdsRef.current.delete(effectiveChannel.nanoid);
+                              triedHuhuRescueIdsRef.current.delete(effectiveChannel.nanoid);
+                            }
+                            setForceYoutubeFallback(false);
+                            setActiveMirrorIndex(0);
+                            setReloadNonce((n) => n + 1);
+                          }}
+                          className="min-h-10 px-4 rounded-lg bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            <RefreshCw className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                            <span>Réessayer</span>
+                          </span>
+                        </button>
+                        {activeVpnProxy && onDisableVpn && (
+                          <button
+                            type="button"
+                            onClick={onDisableVpn}
+                            className="min-h-10 px-4 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/50 text-xs font-bold text-rose-200"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Power className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                              <span>Couper le VPN & lire normalement</span>
+                            </span>
+                          </button>
+                        )}
+                        {onOpenVpnSettings && (
+                          <button
+                            type="button"
+                            onClick={onOpenVpnSettings}
+                            className="min-h-10 px-4 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-[#0A0E14] text-xs font-bold"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <Shield className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                              <span>{activeVpnProxy ? 'Changer pays VPN' : 'Activer VPN par pays'}</span>
+                            </span>
+                          </button>
+                        )}
+                        {canZap && (
+                          <button
+                            type="button"
+                            onClick={() => handleZap(1)}
+                            className="min-h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold"
+                          >
+                            <span className="flex items-center gap-1.5">
+                              <span>Chaîne suivante</span>
+                              <ChevronRight className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="p-6 text-center space-y-3 max-w-md">
+                  <Tv className="w-10 h-10 text-cyan-400 mx-auto" />
+                  <p className="text-sm font-bold text-white">
+                    Aucune chaîne TV directe associée automatiquement à ce match.
+                  </p>
+                  <p className="text-xs text-slate-400">
+                    Utilisez la recherche YouTube ci-dessous ou ouvrez la Zone Chaînes Foot (2 000+) pour lancer une chaîne sportive.
+                  </p>
+                </div>
+              )}
+
+              {/* BARRE PERSISTANTE EN FONDU PRÉC./SUIV. (TOUJOURS DISPONIBLE MÊME EN PLEIN ÉCRAN / GRAND FORMAT) */}
+              {(canZap || isFullscreen) && (
+                <div
+                  className="absolute top-2.5 sm:top-3 left-1/2 -translate-x-1/2 z-30 max-w-[96%] bg-black/50 hover:bg-black/85 focus-within:bg-black/85 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity duration-200 border border-white/20 backdrop-blur-md rounded-xl px-1.5 py-1 shadow-xl"
+                  aria-label="Barre de zapping rapide en plein écran"
+                >
+                  <div className="flex items-center gap-1 sm:gap-1.5">
                     {canZap && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleZap(-1)}
+                          className="min-h-8 px-2.5 rounded-lg bg-white/10 hover:bg-cyan-400 text-white hover:text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400"
+                          title="Chaîne précédente (Ch-)"
+                        >
+                          <span className="flex items-center gap-1">
+                            <ChevronLeft className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                            <span>Préc.</span>
+                          </span>
+                        </button>
+
+                        <span className="px-2 text-[11px] font-mono-tabular text-cyan-200 font-semibold truncate max-w-[140px] sm:max-w-[240px]">
+                          {currentPlaylistIndex + 1}/{effectivePlaylist.length}
+                          {effectiveChannel ? ` · ${effectiveChannel.name}` : ''}
+                        </span>
+
+                        <button
+                          type="button"
+                          onClick={() => handleZap(1)}
+                          className="min-h-8 px-2.5 rounded-lg bg-white/10 hover:bg-cyan-400 text-white hover:text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400"
+                          title="Chaîne suivante (Ch+)"
+                        >
+                          <span className="flex items-center gap-1">
+                            <span>Suiv.</span>
+                            <ChevronRight className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                          </span>
+                        </button>
+                      </>
+                    )}
+
+                    {isFullscreen && effectivePlaylist.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => handleZap(1)}
-                        className="min-h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-[#0A0E14] text-xs font-bold flex items-center gap-1.5"
+                        onClick={() => setShowFsDrawer((v) => !v)}
+                        className={`min-h-8 px-2.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                          showFsDrawer
+                            ? 'bg-cyan-400 text-[#0A0E14]'
+                            : 'bg-white/10 hover:bg-white/20 text-white'
+                        }`}
+                        title="Afficher / masquer la liste des chaînes en plein écran"
                       >
-                        <span>Chaîne suivante</span>
-                        <ChevronRight className="w-4 h-4" />
+                        <span className="flex items-center gap-1">
+                          <ListVideo className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                          <span className="hidden sm:inline">Chaînes</span>
+                        </span>
+                      </button>
+                    )}
+
+                    {isFullscreen && (
+                      <button
+                        type="button"
+                        onClick={() => void toggleFullscreen()}
+                        className="min-h-8 px-2.5 rounded-lg bg-white/10 hover:bg-rose-500 text-white text-xs font-bold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-white"
+                        title="Quitter le plein écran"
+                      >
+                        <span className="flex items-center gap-1">
+                          <Minimize2 className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                          <span className="hidden sm:inline">Réduire</span>
+                        </span>
                       </button>
                     )}
                   </div>
                 </div>
               )}
-            </>
-          ) : (
-            <div className="p-6 text-center space-y-3 max-w-md">
-              <Tv className="w-10 h-10 text-cyan-400 mx-auto" />
-              <p className="text-sm font-bold text-white">
-                Aucune chaîne TV directe associée automatiquement à ce match.
-              </p>
-              <p className="text-xs text-slate-400">
-                Utilisez la recherche YouTube ci-dessous ou ouvrez la Zone Chaînes Foot (2 000+) pour lancer une chaîne sportive.
-              </p>
-            </div>
-          )}
 
-          {effectiveChannel && !streamError && statusNote && !loadingStream && (
-            <div className="pointer-events-none absolute top-3 left-3 bg-black/70 backdrop-blur border border-white/10 px-2.5 py-1 rounded text-[11px] font-mono text-slate-200 flex items-center gap-1.5">
-              <Volume2 className="w-3 h-3 text-cyan-400 shrink-0" />
-              <span>{statusNote}</span>
-              {streamMirrors.length > 1 && (
-                <span className="text-cyan-300">
-                  · Flux {activeMirrorIndex + 1}/{streamMirrors.length}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* BARRE INFÉRIEURE : MIROIRS / DIFFUSEURS DU MATCH / YOUTUBE / ZAPPING MOBILE */}
-        <div className="bg-white/[0.02] border-t border-white/10 px-4 py-3 space-y-2.5 overflow-y-auto max-h-56">
-          <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
-            <div className="flex items-center gap-2 flex-wrap">
-              {streamMirrors.length > 1 && (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-slate-400 font-semibold flex items-center gap-1">
-                    <Radio className="w-3.5 h-3.5 text-cyan-400" />
-                    Flux secours :
-                  </span>
-                  {streamMirrors.map((_, idx) => (
+              {/* TIROIR FLOTTANT DE CHAÎNES EN PLEIN ÉCRAN (si ouvert via bouton "Chaînes") */}
+              {isFullscreen && showFsDrawer && effectivePlaylist.length > 0 && (
+                <div className="absolute top-0 right-0 bottom-0 z-30 w-80 max-w-[85vw] bg-[#090d16]/92 backdrop-blur-md border-l border-white/15 flex flex-col">
+                  <div className="p-2.5 border-b border-white/10 flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white truncate">
+                      Chaînes ({filteredPlaylist.length})
+                    </span>
                     <button
-                      key={idx}
                       type="button"
-                      onClick={() => setActiveMirrorIndex(idx)}
-                      className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold transition-colors ${
-                        idx === activeMirrorIndex
-                          ? 'bg-cyan-400 text-[#0A0E14]'
-                          : 'bg-[#111722] text-slate-300 border border-white/10 hover:bg-white/10'
-                      }`}
+                      onClick={() => setShowFsDrawer(false)}
+                      className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0"
+                      aria-label="Fermer la liste"
                     >
-                      Serveur {idx + 1}
+                      <span className="flex items-center justify-center w-full h-full">
+                        <X className="w-4 h-4" strokeWidth={2.2} />
+                      </span>
                     </button>
-                  ))}
+                  </div>
+                  <div className="p-2 border-b border-white/10">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" strokeWidth={2.2} />
+                      <input
+                        type="search"
+                        value={sidebarQuery}
+                        onChange={(e) => setSidebarQuery(e.target.value)}
+                        placeholder="Filtrer…"
+                        className="w-full min-h-9 bg-[#111827] border border-white/15 rounded-lg pl-8 pr-2.5 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400/70"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y p-2 space-y-1.5">
+                    {visibleSidebarChannels.map(renderChannelRow)}
+                    {filteredPlaylist.length > sidebarLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setSidebarLimit((n) => n + SIDEBAR_PAGE_SIZE)}
+                        className="w-full min-h-9 rounded-lg bg-[#111827] hover:bg-white/10 border border-white/10 text-xs font-bold text-cyan-300"
+                      >
+                        Afficher plus ({filteredPlaylist.length - sidebarLimit})
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
-
-              {resolvedUrl && (
-                <a
-                  href={resolvedUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-300"
-                >
-                  <ExternalLink className="w-3 h-3 text-cyan-400" />
-                  Ouvrir le flux
-                </a>
-              )}
             </div>
 
-            {canZap && (
-              <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
-                <span>Zapping rapide :</span>
-                <button
-                  type="button"
-                  onClick={() => handleZap(-1)}
-                  className="px-2 py-1 rounded bg-[#111722] border border-white/10 text-slate-200 hover:text-cyan-300"
-                >
-                  ◀ Préc.
-                </button>
-                <span className="font-mono-tabular text-cyan-300 font-bold">
-                  {currentPlaylistIndex + 1}/{effectivePlaylist.length}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleZap(1)}
-                  className="px-2 py-1 rounded bg-[#111722] border border-white/10 text-slate-200 hover:text-cyan-300"
-                >
-                  Suiv. ▶
-                </button>
+            {/* BARRE INFÉRIEURE SOUS LA VIDÉO (Qualité HLS, Flux secours, Matchs) */}
+            {!isFullscreen && (
+              <div className="shrink-0 bg-[#0b101b] border-t border-white/10 px-3 sm:px-4 py-2.5 space-y-2 overflow-y-auto scroll-fluid-y max-h-44">
+                <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    {hlsModeLabel && (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px] font-semibold">
+                        <span>{hlsModeLabel}</span>
+                        {hlsLevels.length > 1 && (
+                          <select
+                            aria-label="Qualité HLS"
+                            value={selectedHlsLevel}
+                            onChange={(e) => {
+                              const lvl = Number(e.target.value);
+                              setSelectedHlsLevel(lvl);
+                              if (hlsRef.current) {
+                                hlsRef.current.currentLevel = lvl;
+                              }
+                            }}
+                            className="bg-[#0A0E14] text-emerald-200 border border-emerald-500/30 rounded px-1.5 py-0.5 text-[11px] outline-none cursor-pointer"
+                          >
+                            <option value={-1}>Auto</option>
+                            {hlsLevels.map((lvl) => (
+                              <option key={lvl.index} value={lvl.index}>
+                                {lvl.label}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+                      </div>
+                    )}
+
+                    {streamMirrors.length > 1 && (
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-slate-400 font-semibold flex items-center gap-1">
+                          <Radio className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+                          <span>Flux secours :</span>
+                        </span>
+                        {streamMirrors.map((_, idx) => (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => setActiveMirrorIndex(idx)}
+                            className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold transition-colors ${
+                              idx === activeMirrorIndex
+                                ? 'bg-cyan-400 text-[#0A0E14]'
+                                : 'bg-[#111722] text-slate-300 border border-white/10 hover:bg-white/10'
+                            }`}
+                          >
+                            Serveur {idx + 1}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {resolvedUrl && (
+                      <a
+                        href={resolvedUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-300"
+                      >
+                        <ExternalLink className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+                        <span>Ouvrir le flux</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+
+                {match && matchVerifiedChannels.length > 0 && (
+                  <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-white/5">
+                    <span className="text-[11px] text-slate-400 font-semibold mr-1">
+                      Chaînes détectées :
+                    </span>
+                    {matchVerifiedChannels.map((ch) => {
+                      const active = effectiveChannel?.nanoid === ch.nanoid;
+                      return (
+                        <button
+                          key={ch.nanoid}
+                          type="button"
+                          onClick={() => selectChannelFromUi(ch)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                            active
+                              ? 'bg-cyan-400 text-[#0A0E14]'
+                              : 'bg-[#111722] text-slate-200 border border-white/10 hover:bg-white/10'
+                          }`}
+                        >
+                          {ch.country ? `${flagEmoji(ch.country)} ` : ''}
+                          {ch.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {match && (
+                  <div className="space-y-2 pt-1 border-t border-white/5">
+                    <MatchVideoSearch match={match} />
+                    <div className="flex items-center gap-2 flex-wrap text-[11px]">
+                      <span className="text-slate-500">Portails externes :</span>
+                      {STREAM_PORTALS.map((p) => (
+                        <a
+                          key={p.id}
+                          href={p.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#111722] border border-white/10 text-cyan-300 hover:bg-white/10"
+                        >
+                          <span>{p.name}</span>
+                          <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          {match && matchVerifiedChannels.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-white/5">
-              <span className="text-[11px] text-slate-400 font-semibold mr-1">
-                Chaînes détectées :
-              </span>
-              {matchVerifiedChannels.map((ch) => {
-                const active = effectiveChannel?.nanoid === ch.nanoid;
-                return (
-                  <button
-                    key={ch.nanoid}
-                    type="button"
-                    onClick={() => onSelectChannel(ch)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
-                      active
-                        ? 'bg-cyan-400 text-[#0A0E14]'
-                        : 'bg-[#111722] text-slate-200 border border-white/10 hover:bg-white/10'
-                    }`}
-                  >
-                    {ch.country ? `${flagEmoji(ch.country)} ` : ''}
-                    {ch.name}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          {/* COLONNE DROITE : LISTE LATÉRALE DES CHAÎNES (DESIGN YOUTUBE / HUHU.TO / VAVOO) */}
+          {!isFullscreen && effectivePlaylist.length > 0 && (
+            <aside
+              aria-label="Liste des chaînes disponibles"
+              className="w-full lg:w-[340px] xl:w-[380px] shrink-0 border-t lg:border-t-0 lg:border-l border-white/10 bg-[#0b111d] flex flex-col min-h-[200px] max-h-[38vh] lg:min-h-0 lg:max-h-none"
+            >
+              <div className="shrink-0 p-2.5 sm:p-3 border-b border-white/10 space-y-2 bg-[#0e1525]">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <ListVideo className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
+                    <span className="text-xs sm:text-sm font-bold text-white truncate">
+                      Chaînes du bouquet
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-mono-tabular text-cyan-300 font-semibold shrink-0">
+                    {filteredPlaylist.length.toLocaleString('fr-FR')}
+                  </span>
+                </div>
 
-          {match && (
-            <div className="space-y-2 pt-1 border-t border-white/5">
-              <MatchVideoSearch match={match} />
-              <div className="flex items-center gap-2 flex-wrap text-[11px]">
-                <span className="text-slate-500">Portails externes :</span>
-                {STREAM_PORTALS.map((p) => (
-                  <a
-                    key={p.id}
-                    href={p.url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#111722] border border-white/10 text-cyan-300 hover:bg-white/10"
-                  >
-                    <span>{p.name}</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                ))}
+                <div className="relative">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" strokeWidth={2.2} />
+                  <input
+                    type="search"
+                    value={sidebarQuery}
+                    onChange={(e) => {
+                      setSidebarQuery(e.target.value);
+                      setSidebarLimit(SIDEBAR_PAGE_SIZE);
+                    }}
+                    placeholder="Rechercher dans la liste…"
+                    aria-label="Rechercher une chaîne dans le lecteur"
+                    className="w-full min-h-9 bg-[#111827] border border-white/15 focus:border-cyan-400/70 rounded-lg pl-8 pr-2.5 text-xs text-white placeholder:text-slate-500 outline-none"
+                  />
+                </div>
               </div>
-            </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y p-2 space-y-1.5">
+                {visibleSidebarChannels.length === 0 ? (
+                  <p className="text-xs text-slate-400 text-center py-6">
+                    Aucune chaîne ne correspond à « {sidebarQuery} ».
+                  </p>
+                ) : (
+                  visibleSidebarChannels.map(renderChannelRow)
+                )}
+
+                {filteredPlaylist.length > sidebarLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarLimit((n) => n + SIDEBAR_PAGE_SIZE)}
+                    className="w-full min-h-9 rounded-lg bg-[#111827] hover:bg-white/10 border border-white/15 text-xs font-bold text-cyan-300 transition-colors"
+                  >
+                    Afficher plus ({(filteredPlaylist.length - sidebarLimit).toLocaleString('fr-FR')} restantes)
+                  </button>
+                )}
+              </div>
+            </aside>
           )}
         </div>
       </div>

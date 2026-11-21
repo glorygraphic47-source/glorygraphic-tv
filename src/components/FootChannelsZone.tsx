@@ -11,13 +11,13 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {
-  flagEmoji,
   matchesCountryQuery,
   normalizeSearchText,
   type FamelackChannel,
 } from '@/src/services/famelackApi';
 import { fetchFootChannels, type FootChannelsResponse } from '@/src/services/footChannelsApi';
 import { runFluidityAgent } from '@/src/services/fluidityAgent';
+import { ChannelLogo } from '@/src/components/ChannelLogo';
 import type { ChannelHealth } from '@/src/types/tv';
 
 interface FootChannelsZoneProps {
@@ -150,19 +150,19 @@ export function FootChannelsZone({
     <section id="zone-foot" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
       {/* Header & Summary */}
       <div className="flex items-start justify-between gap-4 flex-wrap">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-2xl sm:text-3xl font-display font-bold text-white flex items-center gap-2.5">
-            <Radio className="w-6 h-6 text-cyan-400 shrink-0" />
-            Zone Chaînes Foot & Sport (2 000+)
+            <Radio className="w-6 h-6 text-cyan-400 shrink-0" strokeWidth={2.2} />
+            <span>Zone Chaînes Foot & Sport (2 000+)</span>
           </h2>
-          <p className="text-xs sm:text-sm text-slate-400 mt-1">
+          <p className="text-xs sm:text-sm text-slate-300 mt-1 leading-relaxed">
             {payload ? (
               <>
                 <span className="font-mono-tabular font-semibold text-cyan-300">
                   {payload.stats.totalUnique.toLocaleString('fr-FR')}
                 </span>{' '}
                 chaînes uniques actives ·{' '}
-                <span className="font-mono-tabular text-slate-300">
+                <span className="font-mono-tabular text-slate-200">
                   {payload.stats.duplicatesMerged.toLocaleString('fr-FR')}
                 </span>{' '}
                 doublons fusionnés en miroirs de secours · classées par langue parlée
@@ -178,20 +178,24 @@ export function FootChannelsZone({
             type="button"
             onClick={() => void verifyVisibleBatch()}
             disabled={checkingBatch || visibleSlice.length === 0}
-            className="min-h-11 flex items-center gap-2 px-3.5 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400"
+            className="min-h-11 px-4 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/15 text-xs sm:text-sm font-semibold text-slate-100 transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400"
           >
-            <Activity className={`w-3.5 h-3.5 text-emerald-400 ${checkingBatch ? 'animate-pulse' : ''}`} />
-            {checkingBatch ? 'Vérification…' : 'Vérifier ce lot'}
+            <span className="flex items-center gap-2">
+              <Activity className={`w-4 h-4 text-emerald-400 shrink-0 ${checkingBatch ? 'animate-pulse' : ''}`} strokeWidth={2.2} />
+              <span>{checkingBatch ? 'Vérification…' : 'Vérifier ce lot'}</span>
+            </span>
           </button>
 
           <button
             type="button"
             onClick={() => void loadCatalog(true)}
             disabled={refreshing}
-            className="min-h-11 flex items-center gap-2 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
+            className="min-h-11 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 disabled:opacity-60 text-[#0A0E14] text-xs sm:text-sm font-bold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-white"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-            {refreshing ? 'Actualisation…' : 'Actualiser la zone Foot'}
+            <span className="flex items-center gap-2">
+              <RefreshCw className={`w-4 h-4 shrink-0 ${refreshing ? 'animate-spin' : ''}`} strokeWidth={2.2} />
+              <span>{refreshing ? 'Actualisation…' : 'Actualiser la zone Foot'}</span>
+            </span>
           </button>
         </div>
       </div>
@@ -223,21 +227,21 @@ export function FootChannelsZone({
         </div>
       )}
 
-      {/* Language Spoken Filter Row (exact counts) */}
+      {/* Language Spoken Filter Row (fluid horizontal scroll on phone/TV, clean wrap on desktop) */}
       {payload && (
-        <div className="space-y-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
-            <Languages className="w-4 h-4 text-cyan-400 shrink-0" />
+        <div className="space-y-2.5">
+          <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-200">
+            <Languages className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
             <span>Filtrer par langue parlée :</span>
           </div>
-          <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="flex items-center gap-2 overflow-x-auto scroll-fluid no-scrollbar pb-1 sm:flex-wrap sm:overflow-visible">
             <button
               type="button"
               onClick={() => setSelectedLang('all')}
-              className={`min-h-9 px-3 py-1 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+              className={`min-h-10 px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                 selectedLang === 'all'
                   ? 'bg-cyan-400 text-[#0A0E14] border-cyan-400'
-                  : 'bg-[#111722] border-white/10 text-slate-300 hover:bg-white/10'
+                  : 'bg-[#111722] border-white/15 text-slate-200 hover:bg-white/10'
               }`}
             >
               Toutes ({payload.stats.totalUnique.toLocaleString('fr-FR')})
@@ -247,10 +251,10 @@ export function FootChannelsZone({
                 key={lang.code}
                 type="button"
                 onClick={() => setSelectedLang(lang.code)}
-                className={`min-h-9 px-3 py-1 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+                className={`min-h-10 px-3.5 py-2 rounded-lg border text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
                   selectedLang === lang.code
                     ? 'bg-cyan-400 text-[#0A0E14] border-cyan-400'
-                    : 'bg-[#111722] border-white/10 text-slate-300 hover:bg-white/10'
+                    : 'bg-[#111722] border-white/15 text-slate-200 hover:bg-white/10'
                 }`}
               >
                 {lang.label}{' '}
@@ -262,16 +266,16 @@ export function FootChannelsZone({
       )}
 
       {/* Search, Category, Portal & Quality Filters */}
-      <div className="flex items-center gap-2 flex-wrap">
-        <div className="relative flex-1 min-w-[220px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="relative sm:col-span-2 lg:col-span-1">
+          <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" strokeWidth={2.2} />
           <input
             type="search"
             value={localQuery}
             onChange={(e) => setLocalQuery(e.target.value)}
-            placeholder="Chercher dans les 2 000+ chaînes Foot (beIN, Canal+, DAZN, Sky, Movistar…)"
+            placeholder="Chercher une chaîne (beIN, Canal+, DAZN…)"
             aria-label="Rechercher une chaîne Foot"
-            className="w-full min-h-11 bg-[#111722] border border-white/10 focus:border-cyan-400/60 rounded-lg pl-9 pr-3 text-sm text-white placeholder:text-slate-500 outline-none"
+            className="w-full min-h-11 bg-[#111722] border border-white/15 focus:border-cyan-400/70 rounded-lg pl-10 pr-3 text-sm text-white placeholder:text-slate-500 outline-none"
           />
         </div>
 
@@ -279,11 +283,11 @@ export function FootChannelsZone({
           value={selectedCategory}
           onChange={(e) => setSelectedCategory(e.target.value)}
           aria-label="Filtrer par catégorie Foot"
-          className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
+          className="w-full min-h-11 bg-[#111722] border border-white/15 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/70"
         >
-          <option value="all">Toutes catégories Foot & Sport</option>
+          <option value="all" className="bg-slate-900 text-white">Toutes catégories Foot & Sport</option>
           {(payload?.stats.byCategory ?? []).map((cat) => (
-            <option key={cat.id} value={cat.id}>
+            <option key={cat.id} value={cat.id} className="bg-slate-900 text-white">
               {cat.label} ({cat.count})
             </option>
           ))}
@@ -293,11 +297,11 @@ export function FootChannelsZone({
           value={selectedPortal}
           onChange={(e) => setSelectedPortal(e.target.value)}
           aria-label="Filtrer par portail IPTV"
-          className="min-h-11 bg-[#111722] border border-white/10 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/60"
+          className="w-full min-h-11 bg-[#111722] border border-white/15 rounded-lg px-3 text-sm text-slate-100 outline-none focus:border-cyan-400/70"
         >
-          <option value="all">Tous les portails connectés</option>
+          <option value="all" className="bg-slate-900 text-white">Tous les portails connectés</option>
           {portalNames.map((p) => (
-            <option key={p} value={p}>
+            <option key={p} value={p} className="bg-slate-900 text-white">
               {p}
             </option>
           ))}
@@ -306,27 +310,29 @@ export function FootChannelsZone({
         <button
           type="button"
           onClick={() => setOnlyVerifiedFluids((v) => !v)}
-          className={`min-h-11 flex items-center gap-1.5 px-3 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+          className={`w-full min-h-11 px-3.5 rounded-lg border text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap focus-visible:outline-2 focus-visible:outline-cyan-400 ${
             onlyVerifiedFluids
-              ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
-              : 'bg-[#111722] border-white/10 text-slate-200 hover:bg-white/10'
+              ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+              : 'bg-[#111722] border-white/15 text-slate-200 hover:bg-white/10'
           }`}
         >
-          <ShieldCheck className="w-3.5 h-3.5" />
-          Flux testés actifs uniquement
+          <span className="flex items-center justify-center gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+            <span className="truncate">Flux testés actifs uniquement</span>
+          </span>
         </button>
       </div>
 
       {/* Results Header */}
       {status === 'ready' && (
-        <div className="flex items-center justify-between text-xs text-slate-400 px-1">
+        <div className="flex items-center justify-between gap-3 flex-wrap text-xs sm:text-sm text-slate-300 px-1">
           <span>
             <strong className="text-white font-mono-tabular">
               {filteredChannels.length.toLocaleString('fr-FR')}
             </strong>{' '}
             chaîne(s) trouvée(s) sans doublon
           </span>
-          <span className="font-mono-tabular">
+          <span className="font-mono-tabular text-slate-400">
             Affichage : {visibleSlice.length.toLocaleString('fr-FR')} /{' '}
             {filteredChannels.length.toLocaleString('fr-FR')}
           </span>
@@ -335,9 +341,9 @@ export function FootChannelsZone({
 
       {/* Channel Grid */}
       {status === 'loading' ? (
-        <div className="flex items-center justify-center gap-2.5 py-12 text-sm text-slate-300 bg-[#111722] border border-white/10 rounded-xl">
-          <Loader2 className="w-5 h-5 animate-spin text-cyan-400" />
-          Collecte et déduplication des chaînes Foot & Sport (Huhu, Kool, Oha, Vavoo, iptv-org, Famelack, Free-TV)…
+        <div className="flex items-center justify-center gap-2.5 py-12 px-4 text-sm text-slate-200 bg-[#111722] border border-white/10 rounded-xl">
+          <Loader2 className="w-5 h-5 animate-spin text-cyan-400 shrink-0" strokeWidth={2.2} />
+          <span>Collecte et déduplication des chaînes Foot & Sport (Huhu, Kool, Oha, Vavoo, iptv-org, Famelack, Free-TV)…</span>
         </div>
       ) : status === 'error' ? (
         <div className="py-10 px-4 text-center bg-[#111722] border border-rose-500/30 rounded-xl space-y-2">
@@ -351,12 +357,12 @@ export function FootChannelsZone({
           </button>
         </div>
       ) : visibleSlice.length === 0 ? (
-        <div className="py-10 text-center text-sm text-slate-400 bg-[#111722] border border-white/10 rounded-xl">
+        <div className="py-10 text-center text-sm text-slate-300 bg-[#111722] border border-white/10 rounded-xl">
           Aucune chaîne trouvée pour cette langue ou ce filtre.
         </div>
       ) : (
         <div className="space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 sm:gap-3.5">
             {visibleSlice.map((ch) => {
               const health = channelHealth[ch.nanoid];
               return (
@@ -364,51 +370,59 @@ export function FootChannelsZone({
                   key={ch.nanoid}
                   type="button"
                   onClick={() => onSelectChannel(ch, filteredChannels)}
-                  className="group min-h-12 w-full text-left bg-[#111722] hover:bg-[#161E2C] border border-white/10 hover:border-cyan-400/50 rounded-lg px-4 py-2.5 flex items-center justify-between gap-3 transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400"
+                  className="group block w-full text-left bg-[#111722] hover:bg-[#172030] border border-white/12 hover:border-cyan-400/60 rounded-xl p-3.5 transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400"
                 >
-                  <div className="min-w-0 flex items-center gap-3">
-                    <span className="text-lg shrink-0" aria-hidden="true">
-                      {ch.country ? flagEmoji(ch.country) : '⚽'}
-                    </span>
-                    <div className="min-w-0">
-                      <p className="text-sm font-semibold text-white truncate">{ch.name}</p>
-                      <p className="text-xs text-slate-400 truncate flex items-center gap-1.5">
-                        <span className="text-cyan-300 font-medium shrink-0">
-                          {ch.spokenLangLabel || 'Autres'}
-                        </span>
-                        <span>· {ch.footCategoryLabel}</span>
-                        <span>· {ch.portalName}</span>
-                        {(ch.mirrorCount ?? 1) > 1 ? (
-                          <span className="text-slate-300 font-mono-tabular shrink-0">
-                            · {ch.mirrorCount} flux secours
+                  <div className="flex items-center justify-between gap-3 w-full">
+                    <div className="min-w-0 flex items-center gap-3 flex-1">
+                      <ChannelLogo
+                        name={ch.name}
+                        country={ch.country}
+                        logo={ch.logo}
+                        category={ch.footCategory}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm sm:text-[15px] font-bold text-white truncate leading-snug">
+                          {ch.name}
+                        </p>
+                        <p className="text-xs text-slate-300/85 truncate mt-1">
+                          <span className="text-cyan-300 font-semibold">
+                            {ch.spokenLangLabel || 'Autres'}
                           </span>
-                        ) : null}
-                        {health ? (
-                          <span
-                            className={`inline-flex items-center gap-1 shrink-0 font-medium ${
-                              health.status === 'fluide'
-                                ? 'text-emerald-300'
+                          {' · '}
+                          <span>{ch.footCategoryLabel}</span>
+                          {(ch.mirrorCount ?? 1) > 1 ? (
+                            <span className="text-slate-200 font-mono-tabular">
+                              {` · ${ch.mirrorCount} flux`}
+                            </span>
+                          ) : null}
+                          {health ? (
+                            <span
+                              className={
+                                health.status === 'fluide'
+                                  ? 'text-emerald-300 font-semibold'
+                                  : health.status === 'moyen'
+                                    ? 'text-amber-300 font-semibold'
+                                    : 'text-rose-300 font-semibold'
+                              }
+                            >
+                              {' · '}
+                              <CheckCircle2 className="w-3.5 h-3.5 inline align-text-bottom mr-0.5" strokeWidth={2.2} />
+                              {health.status === 'fluide'
+                                ? 'Fluide'
                                 : health.status === 'moyen'
-                                  ? 'text-amber-300'
-                                  : 'text-rose-300'
-                            }`}
-                          >
-                            · <CheckCircle2 className="w-3 h-3" />
-                            {health.status === 'fluide'
-                              ? 'Fluide'
-                              : health.status === 'moyen'
-                                ? 'Moyen'
-                                : 'Hors ligne'}
-                            {health.latencyMs ? ` ${health.latencyMs}ms` : ''}
-                          </span>
-                        ) : null}
-                      </p>
+                                  ? 'Moyen'
+                                  : 'Hors ligne'}
+                            </span>
+                          ) : null}
+                        </p>
+                      </div>
                     </div>
+
+                    <span className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-cyan-400/15 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition-colors">
+                      <Play className="w-3.5 h-3.5 fill-current shrink-0" />
+                      <span>Lire</span>
+                    </span>
                   </div>
-                  <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-cyan-400/10 group-hover:bg-cyan-400 text-cyan-300 group-hover:text-[#0A0E14] text-xs font-bold shrink-0 transition-colors">
-                    <Play className="w-3 h-3 fill-current" />
-                    Lire
-                  </span>
                 </button>
               );
             })}

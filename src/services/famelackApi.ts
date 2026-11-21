@@ -6,6 +6,7 @@ const BASE = 'https://data.famelack.com/tv';
 export interface FamelackChannel {
   nanoid: string;
   name: string;
+  logo?: string;
   sources: { streams?: string[]; youtube?: string[] };
   languages: string[];
   country: string;

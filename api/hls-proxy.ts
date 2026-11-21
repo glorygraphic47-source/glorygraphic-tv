@@ -47,16 +47,21 @@ function classifyMediaResponse(finalUrl: string, contentType: string): {
   isDefinitelyBinary: boolean;
   isPlaylistCandidate: boolean;
 } {
+  const isMediaSegmentExt = /\.(ts|m4s|m4a|mp4|aac|mp3|ogg|webm|key)(\?|$)/i.test(finalUrl);
   const isDefinitelyBinary =
-    /\.(ts|m4s|m4a|mp4|aac|mp3|ogg|webm|key)(\?|$)/i.test(finalUrl) ||
-    /video\/(mp2t|m2ts|mp4|webm)|audio\/|application\/octet-stream/i.test(contentType);
+    isMediaSegmentExt ||
+    /video\/(mp2t|m2ts|mp4|webm)|audio\//i.test(contentType);
 
   const isExplicitPlaylist =
     /mpegurl|m3u8/i.test(contentType) || /\.m3u8?(\?|$)/i.test(finalUrl);
 
   const isPlaylistCandidate =
     isExplicitPlaylist ||
-    (!isDefinitelyBinary && (/text\/plain/i.test(contentType) || /playlist|manifest/i.test(finalUrl)));
+    (!isDefinitelyBinary &&
+      (/text\/plain/i.test(contentType) ||
+        /application\/octet-stream/i.test(contentType) ||
+        !contentType ||
+        /playlist|manifest/i.test(finalUrl)));
 
   return {
     isDefinitelyBinary: isDefinitelyBinary && !isExplicitPlaylist,
@@ -156,8 +161,8 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   }
 
   const controller = new AbortController();
-  let idleTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), 15000);
-  const resetIdleTimer = (ms = 22000) => {
+  let idleTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => controller.abort(), 18000);
+  const resetIdleTimer = (ms = 24000) => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => controller.abort(), ms);
   };
@@ -273,15 +278,36 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    // Default cloud server fetch with SSRF-checked redirect loop & User-Agent retry on 403/406
+    // Default cloud server fetch with SSRF-checked redirect loop & User-Agent / Referer retry on 403/406
     let upstream: Response | null = null;
     let finalUrl = target;
 
-    for (let i = 0; i < USER_AGENT_PROFILES.length; i += 1) {
+    const isPortalEdge = /\/sunshine\/|:8008\//i.test(target);
+    const headerProfiles: Array<{ ua: string; extra: Record<string, string> }> = isPortalEdge
+      ? [
+          { ua: USER_AGENT_PROFILES[1], extra: extraHeaders },
+          { ua: USER_AGENT_PROFILES[2], extra: extraHeaders },
+          { ua: USER_AGENT_PROFILES[0], extra: extraHeaders },
+          {
+            ua: USER_AGENT_PROFILES[1],
+            extra: { ...extraHeaders, Referer: `${parsed.origin}/`, Origin: parsed.origin },
+          },
+        ]
+      : [
+          { ua: USER_AGENT_PROFILES[0], extra: extraHeaders },
+          { ua: USER_AGENT_PROFILES[1], extra: extraHeaders },
+          { ua: USER_AGENT_PROFILES[2], extra: extraHeaders },
+          {
+            ua: USER_AGENT_PROFILES[0],
+            extra: { ...extraHeaders, Referer: `${parsed.origin}/`, Origin: parsed.origin },
+          },
+        ];
+
+    for (let i = 0; i < headerProfiles.length; i += 1) {
       const attempt = await fetchDirectWithRedirects(
         target,
-        USER_AGENT_PROFILES[i],
-        extraHeaders,
+        headerProfiles[i].ua,
+        headerProfiles[i].extra,
         controller.signal
       );
       if (!attempt.upstream) {
@@ -292,7 +318,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       upstream = attempt.upstream;
       finalUrl = attempt.finalUrl;
 
-      if ((upstream.status === 403 || upstream.status === 406) && i < USER_AGENT_PROFILES.length - 1) {
+      if ((upstream.status === 403 || upstream.status === 406) && i < headerProfiles.length - 1) {
         await upstream.body?.cancel().catch(() => {});
         upstream = null;
         continue;
@@ -326,7 +352,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    if (isPlaylistCandidate) {
+    const isExplicitPlaylist =
+      /mpegurl|m3u8/i.test(contentType) || /\.m3u8?(\?|$)/i.test(finalUrl);
+
+    if (isExplicitPlaylist) {
       const text = await upstream.text();
       if (text.trimStart().startsWith('#EXTM3U')) {
         const rewritten = rewritePlaylist(text, finalUrl);
@@ -342,17 +371,58 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    res.statusCode = upstream.status === 206 ? 206 : 200;
-    res.setHeader('Content-Type', contentType || 'video/mp2t');
-    res.setHeader('Cache-Control', 'no-store, no-cache');
-    const contentRange = upstream.headers.get('content-range');
-    if (contentRange) res.setHeader('Content-Range', contentRange);
-    const acceptRanges = upstream.headers.get('accept-ranges');
-    if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
-
+    // Read first chunk to sniff disguised #EXTM3U playlists (e.g. served as octet-stream without .m3u8 extension)
     if (upstream.body) {
       reader = upstream.body.getReader();
       resetIdleTimer(22000);
+      const firstRead = await reader.read();
+
+      if (firstRead.done || !firstRead.value) {
+        res.statusCode = upstream.status === 206 ? 206 : 200;
+        res.setHeader('Content-Type', contentType || 'video/mp2t');
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      const firstChunk = Buffer.from(firstRead.value);
+      const headPreview = isPlaylistCandidate
+        ? firstChunk.subarray(0, 64).toString('utf8').trimStart()
+        : '';
+
+      if (isPlaylistCandidate && (headPreview.startsWith('#EXTM3U') || headPreview.startsWith('#EXT-X-'))) {
+        const chunks: Buffer[] = [firstChunk];
+        let totalBytes = firstChunk.length;
+        const MAX_PLAYLIST_BYTES = 2 * 1024 * 1024;
+        while (totalBytes < MAX_PLAYLIST_BYTES) {
+          resetIdleTimer(22000);
+          const next = await reader.read();
+          if (next.done) break;
+          if (next.value && next.value.byteLength > 0) {
+            const buf = Buffer.from(next.value);
+            chunks.push(buf);
+            totalBytes += buf.length;
+          }
+        }
+        const text = Buffer.concat(chunks).toString('utf8');
+        const rewritten = rewritePlaylist(text, finalUrl);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache');
+        if (!res.writableEnded) res.end(rewritten);
+        return;
+      }
+
+      res.statusCode = upstream.status === 206 ? 206 : 200;
+      res.setHeader('Content-Type', contentType || 'video/mp2t');
+      res.setHeader('Cache-Control', 'no-store, no-cache');
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+
+      if (firstChunk.byteLength > 0 && !res.writableEnded) {
+        res.write(firstChunk);
+      }
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;

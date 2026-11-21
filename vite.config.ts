@@ -100,6 +100,37 @@ function resolveColorVarsInMix(value: string, varMap: Map<string, string>): stri
   );
 }
 
+const TAILWIND_RADIUS_FALLBACKS: Record<string, string> = {
+  '--radius-xs': '0.125rem',
+  '--radius-sm': '0.25rem',
+  '--radius-md': '0.375rem',
+  '--radius-lg': '0.5rem',
+  '--radius-xl': '0.75rem',
+  '--radius-2xl': '1rem',
+  '--radius-3xl': '1.5rem',
+  '--radius-4xl': '2rem',
+};
+
+function resolveSpacingAndRadiusVars(value: string): string {
+  let out = value;
+  if (out.includes('--spacing')) {
+    out = out.replace(
+      /calc\(\s*var\(\s*--spacing\s*\)\s*\*\s*(-?[0-9.]+)\s*\)/gi,
+      (_m, factor: string) => {
+        const px = Math.round(parseFloat(factor) * 4 * 1000) / 1000;
+        return px === 0 ? '0px' : `${px}px`;
+      }
+    );
+    out = out.replace(/var\(\s*--spacing\s*\)/gi, '4px');
+  }
+  if (out.includes('--radius-')) {
+    out = out.replace(/var\(\s*(--radius-[a-z0-9]+)\s*\)/gi, (full, token: string) => {
+      return TAILWIND_RADIUS_FALLBACKS[token] ?? full;
+    });
+  }
+  return out;
+}
+
 function transformCssForSmartTv(css: string, filename: string, minify: boolean): string {
   const root: Root = postcss.parse(css);
 
@@ -129,8 +160,8 @@ function transformCssForSmartTv(css: string, filename: string, minify: boolean):
 
     if (atRule.name === 'supports') {
       const p = atRule.params;
-      // Tailwind's baseline --tw-* default initializer block: unwrap unconditionally
-      if (p.includes('-webkit-hyphens:none') || p.includes('margin-trim:block')) {
+      // Tailwind's baseline --tw-* default initializer block: unwrap unconditionally (dev + prod)
+      if (/-webkit-hyphens\s*:\s*none|margin-trim\s*:\s*inline|margin-trim\s*:\s*block/i.test(p)) {
         if (atRule.nodes && atRule.nodes.length > 0) {
           atRule.replaceWith(atRule.nodes);
         } else {
@@ -155,34 +186,139 @@ function transformCssForSmartTv(css: string, filename: string, minify: boolean):
     }
   });
 
-  // 2. Clean modern selectors (:where / :is) & declarations (calc(infinity * 1px), color-mix)
+  // 2. Clean modern selectors (:where / :is / :focus-visible -> also :focus for Smart TV D-pad)
   root.walkRules((rule) => {
     if (rule.selector.includes(':where(') || rule.selector.includes(':is(')) {
       let nextSel = stripPseudoWrapper(rule.selector, ':where');
       nextSel = stripPseudoWrapper(nextSel, ':is');
       rule.selector = nextSel;
     }
+    if (rule.selector.includes(':focus-visible') && !rule.selector.includes(':focus,')) {
+      const parts = rule.selector.split(',').map((s) => s.trim()).filter(Boolean);
+      const expanded: string[] = [];
+      for (const part of parts) {
+        expanded.push(part);
+        if (part.includes(':focus-visible')) {
+          expanded.push(part.replace(/:focus-visible/g, ':focus'));
+        }
+      }
+      rule.selector = expanded.join(', ');
+    }
   });
 
+  // 3. Expand logical properties, resolve --spacing / --radius / color-mix / oklab / translate / dvh / grid-gap
   root.walkDecls((decl) => {
     let val = decl.value;
     if (val.includes('infinity')) {
       val = val.replace(/calc\(\s*infinity\s*\*\s*1px\s*\)/gi, '9999px');
     }
+    if (val.includes('--spacing') || val.includes('--radius-')) {
+      val = resolveSpacingAndRadiusVars(val);
+    }
+    if (decl.prop === '--tw-gradient-position' && /\bin\s+(?:oklab|oklch|lab|lch|srgb)\b/i.test(val)) {
+      val = val.replace(/\s+in\s+(?:oklab|oklch|lab|lch|srgb)\b/gi, '');
+    }
     if (val.includes('color-mix(')) {
       val = resolveColorVarsInMix(val, colorVarMap);
-      // Drop fallback-impossible dynamic color-mix declarations so older engines don't drop adjacent rules
       if (val.includes('color-mix(')) {
         decl.remove();
         return;
       }
     }
     decl.value = val;
+
+    const prop = decl.prop.toLowerCase();
+
+    if (prop === 'padding-inline') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'padding-left', value: val }),
+        postcss.decl({ prop: 'padding-right', value: val })
+      );
+      return;
+    }
+    if (prop === 'padding-inline-start') {
+      decl.replaceWith(postcss.decl({ prop: 'padding-left', value: val }));
+      return;
+    }
+    if (prop === 'padding-inline-end') {
+      decl.replaceWith(postcss.decl({ prop: 'padding-right', value: val }));
+      return;
+    }
+    if (prop === 'padding-block') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'padding-top', value: val }),
+        postcss.decl({ prop: 'padding-bottom', value: val })
+      );
+      return;
+    }
+    if (prop === 'margin-inline') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'margin-left', value: val }),
+        postcss.decl({ prop: 'margin-right', value: val })
+      );
+      return;
+    }
+    if (prop === 'margin-inline-start') {
+      decl.replaceWith(postcss.decl({ prop: 'margin-left', value: val }));
+      return;
+    }
+    if (prop === 'margin-inline-end') {
+      decl.replaceWith(postcss.decl({ prop: 'margin-right', value: val }));
+      return;
+    }
+    if (prop === 'margin-block') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'margin-top', value: val }),
+        postcss.decl({ prop: 'margin-bottom', value: val })
+      );
+      return;
+    }
+    if (prop === 'inset') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'top', value: val }),
+        postcss.decl({ prop: 'right', value: val }),
+        postcss.decl({ prop: 'bottom', value: val }),
+        postcss.decl({ prop: 'left', value: val })
+      );
+      return;
+    }
+    if (prop === 'inset-inline') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'left', value: val }),
+        postcss.decl({ prop: 'right', value: val })
+      );
+      return;
+    }
+    if (prop === 'inset-block') {
+      decl.replaceWith(
+        postcss.decl({ prop: 'top', value: val }),
+        postcss.decl({ prop: 'bottom', value: val })
+      );
+      return;
+    }
+    if (prop === 'translate') {
+      decl.cloneBefore({
+        prop: 'transform',
+        value: 'translate(var(--tw-translate-x, 0), var(--tw-translate-y, 0))',
+      });
+      return;
+    }
+    if (prop === 'gap') {
+      decl.cloneBefore({ prop: 'grid-gap', value: val });
+      return;
+    }
+    if (/\b\d+(?:\.\d+)?[dsl]vh\b/i.test(val)) {
+      decl.cloneBefore({
+        prop: decl.prop,
+        value: val.replace(/(\d+(?:\.\d+)?)[dsl]vh\b/gi, '$1vh'),
+      });
+      return;
+    }
   });
 
   const postCssOutput = root.toString();
 
-  // 3. Downlevel colors (#rrggbbaa -> rgba, space rgb -> rgba), inset, logical properties, and vendor prefixes
+  // 4. Downlevel colors (#rrggbbaa -> rgba, space rgb -> rgba, oklch -> rgb) and vendor prefixes
   try {
     const result = lightningTransform({
       filename,
@@ -218,7 +354,11 @@ function smartTvCssCompatPlugin(): Plugin {
         !code.includes('@layer') &&
         !code.includes('color-mix(') &&
         !code.includes(':where(') &&
-        !code.includes('@property')
+        !code.includes('@property') &&
+        !code.includes('padding-inline') &&
+        !code.includes('padding-block') &&
+        !code.includes('--spacing') &&
+        !code.includes('inset:')
       ) {
         return null;
       }

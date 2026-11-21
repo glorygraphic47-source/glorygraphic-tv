@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Socle compatible Smart TV / LG Wisdom / Opera Tablet (sans @layer) */
+/* Socle compatible Smart TV / LG Wisdom / Opera Tablet / Mobile / Desktop */
 *, *::before, *::after {
   box-sizing: border-box;
 }
@@ -10,6 +10,9 @@ html, body {
   color: #F1F5F9;
   margin: 0;
   padding: 0;
+  overflow-x: hidden;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: rgba(34, 211, 238, 0.18);
 }
 
 a {
@@ -26,6 +29,97 @@ button {
   background-color: transparent;
   border: 0 solid transparent;
   cursor: pointer;
+}
+
+svg {
+  flex-shrink: 0;
+}
+
+/* Fluidité de défilement multi-appareils (tactile iOS/Android, souris, molette Magic Remote TV) */
+.scroll-fluid {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scroll-behavior: smooth;
+  scroll-snap-type: x proximity;
+}
+
+.scroll-fluid > * {
+  scroll-snap-align: start;
+}
+
+.scroll-fluid-y {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  scroll-behavior: smooth;
+}
+
+/* Repli Flexbox gap automatique pour navigateurs TV anciens (Opera Tablet / Chrome < 84 / Safari < 14.1) */
+html.no-flex-gap .flex.gap-1 > * + *,
+html.no-flex-gap .inline-flex.gap-1 > * + * {
+  margin-left: 4px;
+}
+
+html.no-flex-gap .flex.gap-1\.5 > * + *,
+html.no-flex-gap .inline-flex.gap-1\.5 > * + * {
+  margin-left: 6px;
+}
+
+html.no-flex-gap .flex.gap-2 > * + *,
+html.no-flex-gap .inline-flex.gap-2 > * + * {
+  margin-left: 8px;
+}
+
+html.no-flex-gap .flex.gap-2\.5 > * + *,
+html.no-flex-gap .inline-flex.gap-2\.5 > * + * {
+  margin-left: 10px;
+}
+
+html.no-flex-gap .flex.gap-3 > * + *,
+html.no-flex-gap .inline-flex.gap-3 > * + * {
+  margin-left: 12px;
+}
+
+html.no-flex-gap .flex.gap-4 > * + *,
+html.no-flex-gap .inline-flex.gap-4 > * + * {
+  margin-left: 16px;
+}
+
+html.no-flex-gap .flex.flex-wrap.gap-1\.5 > *,
+html.no-flex-gap .flex.flex-wrap.gap-2 > *,
+html.no-flex-gap .flex.flex-wrap.gap-3 > * {
+  margin-left: 0;
+  margin-right: 8px;
+  margin-bottom: 8px;
+}
+
+html.no-flex-gap .flex-col.gap-1 > * + * {
+  margin-left: 0;
+  margin-top: 4px;
+}
+
+html.no-flex-gap .flex-col.gap-1\.5 > * + * {
+  margin-left: 0;
+  margin-top: 6px;
+}
+
+html.no-flex-gap .flex-col.gap-2 > * + * {
+  margin-left: 0;
+  margin-top: 8px;
+}
+
+html.no-flex-gap .flex-col.gap-2\.5 > * + * {
+  margin-left: 0;
+  margin-top: 10px;
+}
+
+html.no-flex-gap .flex-col.gap-3 > * + * {
+  margin-left: 0;
+  margin-top: 12px;
+}
+
+html.no-flex-gap .flex-col.gap-4 > * + * {
+  margin-left: 0;
+  margin-top: 16px;
 }
 
 @supports not (aspect-ratio: 16 / 9) {
@@ -71,6 +165,10 @@ button {
 
 @media (prefers-reduced-motion: reduce) {
   html {
+    scroll-behavior: auto;
+  }
+  .scroll-fluid,
+  .scroll-fluid-y {
     scroll-behavior: auto;
   }
   *, *::before, *::after {

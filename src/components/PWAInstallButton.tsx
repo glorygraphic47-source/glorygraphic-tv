@@ -29,11 +29,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenSmartT
         type="button"
         onClick={() => void handleClick()}
         aria-label="Installer l’application GloryGraphic TV"
-        className="flex items-center gap-1.5 min-h-10 px-3 rounded-lg bg-[#111722] hover:bg-white/10 border border-cyan-400/40 text-cyan-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400"
+        className="min-h-10 px-3 rounded-lg bg-[#111722] hover:bg-white/10 border border-cyan-400/40 text-cyan-300 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-cyan-400"
       >
-        <Download className="w-3.5 h-3.5 shrink-0" />
-        <span className="hidden sm:inline">Installer l’app</span>
-        <span className="sm:hidden">Installer</span>
+        <span className="flex items-center gap-1.5">
+          <Download className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+          <span className="hidden sm:inline">Installer l’app</span>
+          <span className="sm:hidden">Installer</span>
+        </span>
       </button>
 
       {showGuide && (
