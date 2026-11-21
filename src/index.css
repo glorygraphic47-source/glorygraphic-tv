@@ -39,18 +39,11 @@ svg {
 .scroll-fluid {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
-  scroll-behavior: smooth;
-  scroll-snap-type: x proximity;
-}
-
-.scroll-fluid > * {
-  scroll-snap-align: start;
 }
 
 .scroll-fluid-y {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  scroll-behavior: smooth;
 }
 
 /* Repli Flexbox gap automatique pour navigateurs TV anciens (Opera Tablet / Chrome < 84 / Safari < 14.1) */
@@ -138,7 +131,7 @@ html.no-flex-gap .flex-col.gap-4 > * + * {
   }
 
   html {
-    scroll-behavior: smooth;
+    scroll-behavior: auto;
     font-family: var(--font-sans);
     background-color: #0A0E14;
     color: #F1F5F9;

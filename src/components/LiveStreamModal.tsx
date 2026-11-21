@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ExternalLink,
+  Gauge,
   ListVideo,
   Loader2,
   Maximize2,
@@ -57,7 +58,25 @@ interface LiveStreamModalProps {
   onClose: () => void;
 }
 
-const SIDEBAR_PAGE_SIZE = 80;
+const SIDEBAR_PAGE_SIZE = 40;
+
+function pickEcoLevelIndex(levels: Array<{ height?: number; bitrate?: number }>): number {
+  if (!levels || levels.length <= 1) return -1;
+  let bestIdx = 0;
+  let bestScore = -1;
+  levels.forEach((lvl, idx) => {
+    const h = lvl.height ?? 0;
+    const br = lvl.bitrate ?? 0;
+    if ((h > 0 && h <= 576) || (h === 0 && br > 0 && br <= 1_400_000)) {
+      const score = h > 0 ? h : br;
+      if (score >= bestScore) {
+        bestScore = score;
+        bestIdx = idx;
+      }
+    }
+  });
+  return bestIdx;
+}
 
 function toYouTubeEmbedUrl(raw: string): string | null {
   try {
@@ -127,6 +146,9 @@ export function LiveStreamModal({
   const [hlsLevels, setHlsLevels] = useState<Array<{ index: number; label: string }>>([]);
   const [selectedHlsLevel, setSelectedHlsLevel] = useState<number>(-1);
   const [hlsModeLabel, setHlsModeLabel] = useState<string>('');
+  const [ecoDataMode, setEcoDataMode] = useState(true);
+  const ecoDataModeRef = useRef(ecoDataMode);
+  ecoDataModeRef.current = ecoDataMode;
 
   // Only set when VPN is explicitly activated by the user
   const activeVpnProxy = getActiveVpnProxyUrl(vpnSettings);
@@ -196,7 +218,7 @@ export function LiveStreamModal({
   }, [currentPlaylistIndex, sidebarLimit]);
 
   useEffect(() => {
-    activeItemRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    activeItemRef.current?.scrollIntoView({ block: 'nearest' });
   }, [effectiveChannel?.nanoid, showFsDrawer]);
 
   // Reset sidebar search when playlist root changes or modal closes
@@ -600,21 +622,26 @@ export function LiveStreamModal({
               hlsRef.current.destroy();
               hlsRef.current = null;
             }
+            const ecoActive = ecoDataModeRef.current;
             const hls = new Hls({
               enableWorker: false, // Smart TV / Opera Tablet compatibility
               lowLatencyMode: false,
-              startFragPrefetch: true,
-              backBufferLength: 30,
-              maxBufferLength: 30,
-              maxMaxBufferLength: 60,
+              capLevelToPlayerSize: true,
+              abrEwmaDefaultEstimate: ecoActive ? 550_000 : 1_800_000,
+              abrMaxWithRealBitrate: true,
+              startFragPrefetch: false,
+              backBufferLength: ecoActive ? 4 : 10,
+              maxBufferLength: ecoActive ? 8 : 16,
+              maxMaxBufferLength: ecoActive ? 14 : 26,
+              maxBufferSize: (ecoActive ? 12 : 28) * 1000 * 1000,
               maxBufferHole: 0.5,
-              nudgeMaxRetry: 5,
+              nudgeMaxRetry: 4,
               manifestLoadingTimeOut: 9000,
               manifestLoadingMaxRetry: 1,
               levelLoadingTimeOut: 12000,
               levelLoadingMaxRetry: 2,
-              fragLoadingTimeOut: 18000,
-              fragLoadingMaxRetry: 3,
+              fragLoadingTimeOut: 16000,
+              fragLoadingMaxRetry: 2,
             });
             hlsRef.current = hls;
 
@@ -629,7 +656,8 @@ export function LiveStreamModal({
 
             hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
               if (cancelled) return;
-              const levels = (data?.levels ?? []).map((lvl, idx) => ({
+              const rawLevels = data?.levels ?? [];
+              const levels = rawLevels.map((lvl, idx) => ({
                 index: idx,
                 label: lvl.height
                   ? `${lvl.height}p`
@@ -638,8 +666,22 @@ export function LiveStreamModal({
                     : `Flux ${idx + 1}`,
               }));
               setHlsLevels(levels);
-              setSelectedHlsLevel(-1);
-              setHlsModeLabel(levels.length > 1 ? 'HLS Adaptatif' : 'HLS');
+              if (ecoDataModeRef.current && rawLevels.length > 1) {
+                const capIdx = pickEcoLevelIndex(rawLevels);
+                hls.autoLevelCapping = capIdx;
+                hls.currentLevel = capIdx;
+                setSelectedHlsLevel(capIdx);
+              } else {
+                hls.autoLevelCapping = -1;
+                setSelectedHlsLevel(-1);
+              }
+              setHlsModeLabel(
+                ecoDataModeRef.current
+                  ? 'Éco Data'
+                  : levels.length > 1
+                    ? 'HLS HD Auto'
+                    : 'HLS'
+              );
               setLoadingStream(false);
               attemptPlayVideo();
             });
@@ -818,7 +860,7 @@ export function LiveStreamModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/90 backdrop-blur-md flex items-center justify-center p-1.5 sm:p-3 lg:p-4"
+      className="fixed inset-0 z-50 bg-black/95 flex items-stretch sm:items-center justify-center p-0 sm:p-2 lg:p-3"
       role="dialog"
       aria-modal="true"
       aria-label={modalTitle}
@@ -828,7 +870,7 @@ export function LiveStreamModal({
         className={`relative w-full bg-[#090d16] overflow-hidden flex flex-col shadow-2xl ${
           isFullscreen
             ? 'h-screen max-h-screen max-w-none rounded-none border-0'
-            : 'max-w-[1400px] h-[94vh] max-h-[94vh] border border-white/15 rounded-xl'
+            : 'max-w-[1400px] h-full sm:h-[95vh] max-h-full sm:border sm:border-white/15 sm:rounded-xl'
         }`}
       >
         {/* EN-TÊTE COMPACT (masqué en plein écran pour libérer 100% de la surface vidéo) */}
@@ -926,6 +968,7 @@ export function LiveStreamModal({
                     controls
                     autoPlay
                     playsInline
+                    preload="metadata"
                     x-webkit-airplay="allow"
                     className="w-full h-full object-contain bg-black"
                   />
@@ -1028,7 +1071,7 @@ export function LiveStreamModal({
                     Aucune chaîne TV directe associée automatiquement à ce match.
                   </p>
                   <p className="text-xs text-slate-400">
-                    Utilisez la recherche YouTube ci-dessous ou ouvrez la Zone Chaînes Foot (2 000+) pour lancer une chaîne sportive.
+                    Utilisez la recherche YouTube ci-dessous ou ouvrez la palette TV & Sport pour lancer une chaîne sportive.
                   </p>
                 </div>
               )}
@@ -1036,7 +1079,7 @@ export function LiveStreamModal({
               {/* BARRE PERSISTANTE EN FONDU PRÉC./SUIV. (TOUJOURS DISPONIBLE MÊME EN PLEIN ÉCRAN / GRAND FORMAT) */}
               {(canZap || isFullscreen) && (
                 <div
-                  className="absolute top-2.5 sm:top-3 left-1/2 -translate-x-1/2 z-30 max-w-[96%] bg-black/50 hover:bg-black/85 focus-within:bg-black/85 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity duration-200 border border-white/20 backdrop-blur-md rounded-xl px-1.5 py-1 shadow-xl"
+                  className="absolute top-2.5 sm:top-3 left-1/2 -translate-x-1/2 z-30 max-w-[96%] bg-black/70 hover:bg-black/90 focus-within:bg-black/90 opacity-75 hover:opacity-100 focus-within:opacity-100 transition-opacity duration-150 border border-white/20 rounded-xl px-1.5 py-1 shadow-xl"
                   aria-label="Barre de zapping rapide en plein écran"
                 >
                   <div className="flex items-center gap-1 sm:gap-1.5">
@@ -1110,7 +1153,7 @@ export function LiveStreamModal({
 
               {/* TIROIR FLOTTANT DE CHAÎNES EN PLEIN ÉCRAN (si ouvert via bouton "Chaînes") */}
               {isFullscreen && showFsDrawer && effectivePlaylist.length > 0 && (
-                <div className="absolute top-0 right-0 bottom-0 z-30 w-80 max-w-[85vw] bg-[#090d16]/92 backdrop-blur-md border-l border-white/15 flex flex-col">
+                <div className="absolute top-0 right-0 bottom-0 z-30 w-80 max-w-[85vw] bg-[#090d16]/95 border-l border-white/15 flex flex-col">
                   <div className="p-2.5 border-b border-white/10 flex items-center justify-between gap-2">
                     <span className="text-xs font-bold text-white truncate">
                       Chaînes ({filteredPlaylist.length})
@@ -1159,30 +1202,69 @@ export function LiveStreamModal({
               <div className="shrink-0 bg-[#0b101b] border-t border-white/10 px-3 sm:px-4 py-2.5 space-y-2 overflow-y-auto scroll-fluid-y max-h-44">
                 <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
                   <div className="flex items-center gap-2 flex-wrap">
-                    {hlsModeLabel && (
-                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 font-mono text-[11px] font-semibold">
-                        <span>{hlsModeLabel}</span>
-                        {hlsLevels.length > 1 && (
-                          <select
-                            aria-label="Qualité HLS"
-                            value={selectedHlsLevel}
-                            onChange={(e) => {
-                              const lvl = Number(e.target.value);
-                              setSelectedHlsLevel(lvl);
-                              if (hlsRef.current) {
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const nextEco = !ecoDataMode;
+                        setEcoDataMode(nextEco);
+                        const hls = hlsRef.current;
+                        if (hls) {
+                          if (nextEco && hls.levels.length > 1) {
+                            const capIdx = pickEcoLevelIndex(hls.levels);
+                            hls.autoLevelCapping = capIdx;
+                            hls.currentLevel = capIdx;
+                            setSelectedHlsLevel(capIdx);
+                            setHlsModeLabel('Éco Data');
+                          } else {
+                            hls.autoLevelCapping = -1;
+                            hls.currentLevel = -1;
+                            setSelectedHlsLevel(-1);
+                            setHlsModeLabel(hls.levels.length > 1 ? 'HLS HD Auto' : 'HLS');
+                          }
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-md border text-[11px] font-bold transition-colors whitespace-nowrap ${
+                        ecoDataMode
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30'
+                          : 'bg-[#111722] border-white/15 text-slate-300 hover:bg-white/10'
+                      }`}
+                      title="Réduire la consommation de données et éviter les blocages TV/Mobile"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Gauge className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                        <span>{ecoDataMode ? 'Éco Data : Actif' : 'HD Auto'}</span>
+                      </span>
+                    </button>
+
+                    {hlsModeLabel && hlsLevels.length > 1 && (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/5 border border-white/15 text-slate-200 font-mono text-[11px] font-semibold">
+                        <span>Qualité :</span>
+                        <select
+                          aria-label="Qualité HLS"
+                          value={selectedHlsLevel}
+                          onChange={(e) => {
+                            const lvl = Number(e.target.value);
+                            setSelectedHlsLevel(lvl);
+                            if (hlsRef.current) {
+                              if (lvl === -1 && ecoDataMode) {
+                                const capIdx = pickEcoLevelIndex(hlsRef.current.levels);
+                                hlsRef.current.autoLevelCapping = capIdx;
+                                hlsRef.current.currentLevel = capIdx;
+                              } else {
+                                hlsRef.current.autoLevelCapping = -1;
                                 hlsRef.current.currentLevel = lvl;
                               }
-                            }}
-                            className="bg-[#0A0E14] text-emerald-200 border border-emerald-500/30 rounded px-1.5 py-0.5 text-[11px] outline-none cursor-pointer"
-                          >
-                            <option value={-1}>Auto</option>
-                            {hlsLevels.map((lvl) => (
-                              <option key={lvl.index} value={lvl.index}>
-                                {lvl.label}
-                              </option>
-                            ))}
-                          </select>
-                        )}
+                            }
+                          }}
+                          className="bg-[#0A0E14] text-cyan-200 border border-white/20 rounded px-1.5 py-0.5 text-[11px] outline-none cursor-pointer"
+                        >
+                          <option value={-1}>Auto</option>
+                          {hlsLevels.map((lvl) => (
+                            <option key={lvl.index} value={lvl.index}>
+                              {lvl.label}
+                            </option>
+                          ))}
+                        </select>
                       </div>
                     )}
 
