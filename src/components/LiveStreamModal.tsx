@@ -21,6 +21,7 @@ import {
 import { flagEmoji, languageLabel, type FamelackChannel } from '@/src/services/famelackApi';
 import { resolveHuhuStream } from '@/src/services/huhuApi';
 import { findSameBroadcastReplacement, getChannelsForMatch } from '@/src/services/channelMatcher';
+import { createStreamHealthMonitor } from '@/src/services/fluidityAgent';
 import { STREAM_PORTALS } from '@/src/services/matchAgent';
 import {
   buildHlsProxyUrl,
@@ -87,6 +88,7 @@ export function LiveStreamModal({
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const failedIdsRef = useRef<Set<string>>(new Set());
+  const streamMonitorRef = useRef(createStreamHealthMonitor());
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [loadingStream, setLoadingStream] = useState(false);
@@ -226,11 +228,18 @@ export function LiveStreamModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [channel, match, canZap, handleZap, onClose]);
 
-  // Candidate mirrors for effectiveChannel
+  // Candidate mirrors for effectiveChannel (prioritizes pre-verified healthy mirror from fluidityAgent if available)
   const streamMirrors = useMemo(() => {
     if (!effectiveChannel) return [];
     const list: Array<{ type: 'huhu' | 'stream'; url: string }> = [];
-    if (effectiveChannel.huhuPlayUrl) {
+    const preferredActive = channelHealthRef.current[effectiveChannel.nanoid]?.activeSourceUrl;
+    if (preferredActive && /^https?:\/\//i.test(preferredActive)) {
+      const isHuhuUrl = /https?:\/\/(?:huhu|kool|oha|www2?\.vavoo)\.to\/live\/play\//i.test(
+        preferredActive
+      );
+      list.push({ type: isHuhuUrl ? 'huhu' : 'stream', url: preferredActive });
+    }
+    if (effectiveChannel.huhuPlayUrl && !list.some((x) => x.url === effectiveChannel.huhuPlayUrl)) {
       list.push({ type: 'huhu', url: effectiveChannel.huhuPlayUrl });
     }
     (effectiveChannel.backupHuhuPlayUrls ?? []).forEach((u) => {
@@ -254,6 +263,9 @@ export function LiveStreamModal({
   // Reset mirror index only when selected channel ID changes
   const effectiveChannelId = effectiveChannel?.nanoid ?? '';
   useEffect(() => {
+    if (effectiveChannelId) {
+      streamMonitorRef.current.reset(effectiveChannelId);
+    }
     setActiveMirrorIndex(0);
     setForceYoutubeFallback(false);
     setStreamError(null);
@@ -440,6 +452,8 @@ export function LiveStreamModal({
 
             hls.on(Hls.Events.ERROR, (_evt, data) => {
               if (cancelled || !data.fatal) return;
+              const httpStatus = data.response?.code ?? 0;
+
               if (
                 data.type === Hls.ErrorTypes.MEDIA_ERROR &&
                 hlsRef.current === hls &&
@@ -452,12 +466,17 @@ export function LiveStreamModal({
               if (
                 data.type === Hls.ErrorTypes.NETWORK_ERROR &&
                 hlsRef.current === hls &&
-                !data.response?.code &&
+                (httpStatus === 0 || httpStatus === 404) &&
                 networkRecoveryAttempts < 1
               ) {
                 networkRecoveryAttempts += 1;
+                const decision = streamMonitorRef.current.registerFailure(currentCh, httpStatus);
+                setStatusNote(decision.health.recoveryNote || 'Reconnexion automatique au flux…');
                 hls.startLoad();
                 return;
+              }
+              if (httpStatus === 403 || httpStatus === 404 || httpStatus === 0) {
+                streamMonitorRef.current.registerFailure(currentCh, httpStatus);
               }
               if (backupHuhuUrls.length > 0) {
                 const nextBackup = backupHuhuUrls.shift()!;

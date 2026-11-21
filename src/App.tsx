@@ -39,7 +39,7 @@ import { fetchHuhuChannels, type HuhuGroup } from '@/src/services/huhuApi';
 import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgent';
 import { runFluidityAgent } from '@/src/services/fluidityAgent';
 import { reconcileFixtures } from '@/src/services/fixtureIdentity';
-import { getChannelsForMatch } from '@/src/services/channelMatcher';
+import { getChannelsForMatchesMap } from '@/src/services/channelMatcher';
 import {
   formatVpnBadgeLabel,
   loadVpnSettings,
@@ -415,16 +415,21 @@ export default function App() {
     return Array.from(map.values());
   }, [huhuChannels, sportsChannels, worldChannels, footPoolChannels]);
 
-  // Agent de santé silencieux sur un lot de chaînes
+  // Agent de santé silencieux sur un lot de chaînes (regroupé pour éviter les rafales au démarrage)
   useEffect(() => {
     if (combinedChannels.length === 0) return;
     const ctl = new AbortController();
-    runFluidityAgent(combinedChannels, ctl.signal)
-      .then((results) => {
-        if (!ctl.signal.aborted && results.length > 0) handleUpdateHealth(results);
-      })
-      .catch(() => {});
-    return () => ctl.abort();
+    const debounceTimer = window.setTimeout(() => {
+      runFluidityAgent(combinedChannels, ctl.signal)
+        .then((results) => {
+          if (!ctl.signal.aborted && results.length > 0) handleUpdateHealth(results);
+        })
+        .catch(() => {});
+    }, 800);
+    return () => {
+      window.clearTimeout(debounceTimer);
+      ctl.abort();
+    };
   }, [combinedChannels, handleUpdateHealth]);
 
   // Compteur pour alertes coup d'envoi (1s uniquement si la modale est ouverte, sinon 15s seulement s'il y a des rappels)
@@ -546,6 +551,14 @@ export default function App() {
   const filteredUpcomingMatches = useMemo(() => applyUserFilters(upcomingMatches), [upcomingMatches, applyUserFilters]);
   const filteredFinishedMatches = useMemo(() => applyUserFilters(finishedMatches), [finishedMatches, applyUserFilters]);
   const filteredPostponedMatches = useMemo(() => applyUserFilters(postponedMatches), [postponedMatches, applyUserFilters]);
+
+  const matchChannelsMap = useMemo(() => {
+    const visibleMatches = [
+      ...filteredLiveMatches,
+      ...filteredUpcomingMatches.slice(0, matchesVisible),
+    ];
+    return getChannelsForMatchesMap(visibleMatches, combinedChannels, channelHealth, 12);
+  }, [filteredLiveMatches, filteredUpcomingMatches, matchesVisible, combinedChannels, channelHealth]);
 
   const toggleSubscribe = (id: string) => {
     setSubscribedIds((prev) => {
@@ -1235,7 +1248,7 @@ export default function App() {
             {/* 1. EN DIRECT */}
             {(matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
               filteredLiveMatches.map((m) => {
-                const verifiedChannels = getChannelsForMatch(m, combinedChannels, channelHealth);
+                const verifiedChannels = matchChannelsMap[m.id] ?? [];
                 const hasStream = verifiedChannels.length > 0;
                 return (
                   <article
@@ -1338,7 +1351,7 @@ export default function App() {
               filteredUpcomingMatches.slice(0, matchesVisible).map((m) => {
                 const { time, date } = formatDateTime(m.startTimeMs);
                 const sub = subscribedIds.has(m.id);
-                const verifiedChannels = getChannelsForMatch(m, combinedChannels, channelHealth);
+                const verifiedChannels = matchChannelsMap[m.id] ?? [];
                 return (
                   <article
                     key={m.id}

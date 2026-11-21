@@ -26,7 +26,17 @@ export interface PortalSource { id: string; name: string; url: string; descripti
 export interface NotificationHistoryItem { id: string; title: string; body: string; timestamp: number; }
 export interface ToastMessage { id: string; title: string; message: string; tone: 'info' | 'success' | 'warning' | 'error'; }
 export type FluidityStatus = 'fluide' | 'moyen' | 'hors_ligne';
-export interface ChannelHealth { id: string; status: FluidityStatus; latencyMs: number | null; checkedAt: number; }
+export interface ChannelHealth {
+  id: string;
+  status: FluidityStatus;
+  latencyMs: number | null;
+  checkedAt: number;
+  httpCode?: number | null;
+  attempts?: number;
+  usedMirror?: boolean;
+  activeSourceUrl?: string;
+  recoveryNote?: string;
+}
 export interface MatchAnalysis {
   matchId: string; homeForm: string[]; awayForm: string[];
   h2h: { homeWins: number; draws: number; awayWins: number } | null;

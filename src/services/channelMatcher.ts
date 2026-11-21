@@ -51,14 +51,24 @@ const TEAM_ALIASES: Record<string, string> = {
   'nigéria': 'nigeria',
 };
 
+const TEAM_NORM_CACHE = new Map<string, string>();
+
 // Nettoie les préfixes de clubs (FC, CF, CA, Club, Deportivo...) et accents
 export function normalizeTeamName(raw: string): string {
   if (!raw) return '';
+  const cached = TEAM_NORM_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+
   let s = raw.toLowerCase().trim();
   s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, ''); // Supprime les accents
   s = s.replace(/\b(fc|cf|ca|cd|sc|ac|as|club|deportivo|atletico|united|city)\b/g, ' ');
   s = s.replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
-  return TEAM_ALIASES[s] || s;
+  const normalized = TEAM_ALIASES[s] || s;
+  if (TEAM_NORM_CACHE.size > 2500) {
+    TEAM_NORM_CACHE.clear();
+  }
+  TEAM_NORM_CACHE.set(raw, normalized);
+  return normalized;
 }
 
 // Clé canonique unique indépendante de l'ordre Domicile/Extérieur
@@ -288,6 +298,9 @@ export function getChannelsForMatch(
 
     // VÉRIFICATION 4 : Anti-collision sur les chaînes linéaires (Anti-BEIN SPORTS 1 partout)
     if (isLinearChannel(ch.name)) {
+      if (LINEAR_CHANNEL_COLLISION_REGISTRY.size > 2000) {
+        LINEAR_CHANNEL_COLLISION_REGISTRY.clear();
+      }
       const collisionKey = `${ch.nanoid}::${timeSlot}`;
       const currentOwner = LINEAR_CHANNEL_COLLISION_REGISTRY.get(collisionKey);
       if (currentOwner && currentOwner !== match.id) {
@@ -306,6 +319,140 @@ export function getChannelsForMatch(
   return [...selectedChannels.values()]
     .sort((a, b) => rank(a.nanoid) - rank(b.nanoid) || a.nanoid.localeCompare(b.nanoid))
     .slice(0, limit);
+}
+
+/**
+ * Version optimisée O(chaînes + matchs) utilisée pour afficher la grille des matchs
+ * sans bloquer le thread principal (notamment sur processeurs Smart TV).
+ */
+export function getChannelsForMatchesMap(
+  matches: CollectedMatch[],
+  allChannels: FamelackChannel[],
+  healthMap: Record<string, ChannelHealth>,
+  limit = 12
+): Record<string, FamelackChannel[]> {
+  const result: Record<string, FamelackChannel[]> = {};
+  if (matches.length === 0 || allChannels.length === 0) {
+    for (const m of matches) result[m.id] = [];
+    return result;
+  }
+
+  const now = Date.now();
+  const isHealthyEnough = (id: string) => {
+    const h = healthMap[id];
+    if (!h || now - h.checkedAt >= 120_000) return true;
+    return h.status !== 'hors_ligne';
+  };
+  const getRank = (id: string) => {
+    const h = healthMap[id];
+    const valid = h && now - h.checkedAt < 120_000 ? h : undefined;
+    return valid?.status === 'fluide' ? 0 : valid?.status === 'moyen' ? 1 : 2;
+  };
+
+  // Indexe les chaînes jouables UNE seule fois
+  const channelById = new Map<string, FamelackChannel>();
+  const playable: Array<{
+    ch: FamelackChannel;
+    hay: string;
+    streamHint: string;
+    isLinear: boolean;
+    rank: number;
+  }> = [];
+
+  for (const ch of allChannels) {
+    if (!isHealthyEnough(ch.nanoid)) continue;
+    const hasPlayableSource = Boolean(
+      ch.huhuPlayUrl || ch.sources.streams?.length || ch.sources.youtube?.length
+    );
+    if (!hasPlayableSource) continue;
+
+    channelById.set(ch.nanoid, ch);
+    playable.push({
+      ch,
+      hay: `${ch.name} ${ch.groupLabel ?? ''}`.toLowerCase(),
+      streamHint: ch.huhuPlayUrl || ch.sources.streams?.[0] || '',
+      isLinear: isLinearChannel(ch.name),
+      rank: getRank(ch.nanoid),
+    });
+  }
+
+  // Pré-trie une seule fois par qualité puis ID
+  playable.sort((a, b) => a.rank - b.rank || a.ch.nanoid.localeCompare(b.ch.nanoid));
+
+  if (LINEAR_CHANNEL_COLLISION_REGISTRY.size > 2000) {
+    LINEAR_CHANNEL_COLLISION_REGISTRY.clear();
+  }
+
+  for (const match of matches) {
+    const timeSlot = Math.floor(match.startTimeMs / 3_600_000);
+    const normHome = normalizeTeamName(match.homeTeam);
+    const normAway = normalizeTeamName(match.awayTeam);
+    const canMatchHome = normHome.length > 3;
+    const canMatchAway = normAway.length > 3;
+
+    const validBroadcastIds: string[] = [];
+    for (const b of match.broadcasts ?? []) {
+      if (
+        b.eventId === match.id &&
+        (b.evidence === 'provider-event' || b.evidence === 'editorial') &&
+        /^https:\/\//i.test(b.evidenceUrl) &&
+        Number.isFinite(b.verifiedAt) &&
+        b.verifiedAt <= now &&
+        Number.isFinite(b.validUntil) &&
+        b.validUntil > now
+      ) {
+        validBroadcastIds.push(b.channelId);
+      }
+    }
+
+    // Cas ultra-rapide : pas de broadcast explicite et aucun nom d'équipe exploitable
+    if (validBroadcastIds.length === 0 && !canMatchHome && !canMatchAway) {
+      result[match.id] = [];
+      continue;
+    }
+
+    const picked = new Map<string, FamelackChannel>();
+
+    // 1. D'abord les diffuseurs explicitement certifiés (O(1) via Map)
+    for (const cid of validBroadcastIds) {
+      const ch = channelById.get(cid);
+      if (!ch) continue;
+      const streamUrl = ch.huhuPlayUrl || ch.sources.streams?.[0] || '';
+      if (isStreamEditorialMismatch(ch.name, streamUrl, match)) continue;
+      if (isLinearChannel(ch.name)) {
+        const collisionKey = `${ch.nanoid}::${timeSlot}`;
+        const owner = LINEAR_CHANNEL_COLLISION_REGISTRY.get(collisionKey);
+        if (owner && owner !== match.id) continue;
+        LINEAR_CHANNEL_COLLISION_REGISTRY.set(collisionKey, match.id);
+      }
+      picked.set(ch.nanoid, ch);
+      if (picked.size >= limit) break;
+    }
+
+    // 2. Ensuite rapprochement contextuel par nom d'équipe si encore de la place
+    if (picked.size < limit && (canMatchHome || canMatchAway)) {
+      for (const entry of playable) {
+        if (picked.has(entry.ch.nanoid)) continue;
+        const mentionsTeam =
+          (canMatchHome && entry.hay.includes(normHome)) ||
+          (canMatchAway && entry.hay.includes(normAway));
+        if (!mentionsTeam) continue;
+        if (isStreamEditorialMismatch(entry.ch.name, entry.streamHint, match)) continue;
+        if (entry.isLinear) {
+          const collisionKey = `${entry.ch.nanoid}::${timeSlot}`;
+          const owner = LINEAR_CHANNEL_COLLISION_REGISTRY.get(collisionKey);
+          if (owner && owner !== match.id) continue;
+          LINEAR_CHANNEL_COLLISION_REGISTRY.set(collisionKey, match.id);
+        }
+        picked.set(entry.ch.nanoid, entry.ch);
+        if (picked.size >= limit) break;
+      }
+    }
+
+    result[match.id] = Array.from(picked.values());
+  }
+
+  return result;
 }
 
 export function normalizeChannelName(name: string): string {
