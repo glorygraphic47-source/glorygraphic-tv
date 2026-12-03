@@ -1,0 +1,17 @@
+Tu es un développeur senior et un auditeur de code. Analyse le projet GLORY Pub joint dans son ensemble avant de proposer une refonte.
+
+Objectif du produit : préparer et diffuser, à terme, des annonces commerciales dans plusieurs pays d’Europe, des Amériques et d’Afrique. L’utilisateur choisit les destinations et conserve ses coordonnées professionnelles du Bénin pour être contacté par WhatsApp ou e-mail.
+
+1. Identifie précisément l’architecture, les dépendances, les composants et le fonctionnement des routes serveur.
+2. Distingue les fonctions réellement opérationnelles des fonctions absentes ou qui demandent une connexion externe. N’annonce pas de publication, de recherche web ou d’analyse IA si elle n’est pas effectivement exécutée.
+3. Étudie la logique de recherche, la comparaison des plateformes, la grille d’adéquation, les coordonnées internationales, les sauvegardes et les exports.
+4. Examine les erreurs, la qualité du code, la sécurité des routes, la gestion des accès, les données personnelles, l’accessibilité, le responsive et les performances.
+5. Présente un plan d’amélioration priorisé, avec les fichiers concernés et les limites techniques.
+6. Applique ensuite les modifications que je demande ci-dessous. Préserve les fonctions utiles existantes et les informations commerciales confirmées.
+7. Pour tout service externe, utilise une intégration autorisée et documente les accès nécessaires. Conserve les clés côté serveur ; ne crée pas de résultats ou de statistiques fictifs.
+8. Vérifie les changements par des contrôles adaptés. Indique clairement ce que tu as testé et ce qui reste non vérifié.
+9. Rends le projet source complet modifié en ZIP, ou un patch exploitable, avec le résumé des changements et les instructions de mise en service. Un fichier compilé seul n’est pas suffisant.
+10. Modifier ces fichiers ne modifie pas le site déjà en ligne. Ne recrée pas un autre site par défaut. Pour une reprise du même site dans Sites, conserve le project_id existant et explique les étapes de republication. Un autre hébergeur demande une adaptation explicite.
+
+MES MODIFICATIONS SOUHAITÉES :
+[Décrire ici les fonctions à ajouter, corriger ou améliorer.]

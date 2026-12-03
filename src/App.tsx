@@ -1,1276 +1,1272 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart3,
-  Bell,
-  BellRing,
-  Clock,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Compass,
+  Earth,
   ExternalLink,
+  FolderOpen,
   Info,
-  Play,
-  Radio,
-  RefreshCw,
+  LoaderCircle,
+  Menu,
+  MessageCircle,
+  Plug,
+  Plus,
   Search,
-  Shield,
-  ShieldCheck,
-  Trophy,
-  Tv,
+  X,
 } from 'lucide-react';
 import {
-  fetchFamelackChannels,
-  fetchFamelackCountries,
-  flagEmoji,
-  normalizeSearchText,
-  type FamelackChannel,
-  type FamelackCountry,
-} from '@/src/services/famelackApi';
-import { STREAM_PORTALS, runMatchCollectorAgent } from '@/src/services/matchAgent';
-import { reconcileFixtures } from '@/src/services/fixtureIdentity';
-import { getChannelsForMatchesMap } from '@/src/services/channelMatcher';
-import {
-  formatVpnBadgeLabel,
-  loadVpnSettings,
-  saveVpnSettings,
-  type VpnSettings,
-} from '@/src/services/vpnApi';
-import { IdentityImage } from '@/src/components/IdentityImage';
-import { LiveStreamModal } from '@/src/components/LiveStreamModal';
-import { MatchAnalysisModal } from '@/src/components/MatchAnalysisModal';
-import { MatchVideoSearch } from '@/src/components/MatchVideoSearch';
-import { NotificationsModal } from '@/src/components/NotificationsModal';
-import { OfflineIndicator } from '@/src/components/OfflineIndicator';
-import { UnifiedChannelsPalette } from '@/src/components/UnifiedChannelsPalette';
-import { VpnSettingsModal } from '@/src/components/VpnSettingsModal';
-import type {
-  ChannelHealth,
-  CollectedMatch,
-  MatchAnalysis,
-  NotificationHistoryItem,
-  ToastMessage,
-} from '@/src/types/tv';
+  ACTIVITIES,
+  CHANNELS,
+  COUNTRIES,
+  DEFAULT_WORKSPACE,
+  buildContactLinks,
+  getCountryFlag,
+  getCountryName,
+  matchesMarkets,
+  sanitizeHttpUrl,
+  scoreChannel,
+  validateWorkspaceState,
+  type CampaignDraft,
+  type ChannelAccessCheck,
+  type ChannelItem,
+  type RegionFilter,
+  type WorkspaceState,
+} from '@/src/data/catalog';
+import { ChannelCard } from '@/src/components/ChannelCard';
+import { ChannelDetailModal } from '@/src/components/ChannelDetailModal';
+import { CompareModal } from '@/src/components/CompareModal';
+import { CampaignComposerModal } from '@/src/components/CampaignComposerModal';
+import { DiffusionKitModal } from '@/src/components/DiffusionKitModal';
+import { ContactsView } from '@/src/components/ContactsView';
+import { CampaignsView } from '@/src/components/CampaignsView';
+import { ConnectionsView } from '@/src/components/ConnectionsView';
 
-const LIVE_PAGE_SIZE = 6;
-const UPCOMING_PAGE_SIZE = 12;
-const FIVE_HOURS_MS = 5 * 60 * 60 * 1000;
-const KICKOFF_GRACE_MS = 15 * 60 * 1000;
+type TabId = 'discover' | 'campaigns' | 'contacts' | 'connections';
 
-function dayKeyInTz(ms: number, timeZone: string): string {
-  try {
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(ms));
-  } catch {
-    const d = new Date(ms);
-    return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
-  }
+interface DiscoverResult {
+  title: string;
+  url: string;
+  description: string;
 }
 
-const SUPPORTED_TIMEZONES = [
-  { value: 'Africa/Porto-Novo', label: 'Bénin (Porto-Novo / Cotonou) UTC+1', short: 'Heure de Porto-Novo' },
-  { value: 'Europe/Paris', label: 'France / Europe (Paris) UTC+1/UTC+2', short: 'Heure de Paris' },
-  { value: 'UTC', label: 'Temps Universel Coordonné (UTC)', short: 'Heure UTC' },
-  { value: 'Africa/Lagos', label: 'Nigéria (Lagos) UTC+1', short: 'Heure de Lagos' },
-  { value: 'America/New_York', label: 'USA (New York) UTC-5', short: 'Heure de New York' },
-];
+const LOCAL_STORAGE_KEY = 'glory-pub-v1';
+
+const TAB_LABELS: Record<TabId, string> = {
+  discover: 'Explorer les canaux',
+  campaigns: 'Mes campagnes',
+  contacts: 'Mes contacts',
+  connections: 'Connexions',
+};
+
+function downloadFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export default function App() {
-  // Fuseau horaire sélectionné
-  const [selectedTimezone, setSelectedTimezone] = useState<string>(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('glory_tz') || 'Africa/Porto-Novo';
-    }
-    return 'Africa/Porto-Novo';
-  });
+  const [activeTab, setActiveTab] = useState<TabId>('discover');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const currentTzMeta = useMemo(() => {
-    return SUPPORTED_TIMEZONES.find((tz) => tz.value === selectedTimezone) || SUPPORTED_TIMEZONES[0];
-  }, [selectedTimezone]);
-
-  const handleTimezoneChange = (tz: string) => {
-    setSelectedTimezone(tz);
+  // Workspace state (persisted to server + localStorage)
+  const [workspace, setWorkspace] = useState<WorkspaceState>(() => {
     try {
-      localStorage.setItem('glory_tz', tz);
+      const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
+      if (cached) {
+        return validateWorkspaceState(JSON.parse(cached));
+      }
     } catch {
-      // Ignore storage error
+      // Fall back to default
     }
-  };
-
-  // VPN Settings
-  const [vpnOpen, setVpnOpen] = useState(false);
-  const [vpnSettings, setVpnSettings] = useState<VpnSettings>(() => loadVpnSettings());
-
-  // Filtres globaux & Programme Matchs
-  const [globalQuery, setGlobalQuery] = useState('');
-  const [matchQuery, setMatchQuery] = useState('');
-  const [matchPhaseTab, setMatchPhaseTab] = useState<
-    'all' | 'live' | 'upcoming' | 'finished' | 'postponed'
-  >('all');
-  const [liveVisible, setLiveVisible] = useState(LIVE_PAGE_SIZE);
-  const [upcomingVisible, setUpcomingVisible] = useState(UPCOMING_PAGE_SIZE);
-
-  // État unifié Chaînes TV Monde + Foot/Sport
-  const [countries, setCountries] = useState<FamelackCountry[]>([]);
-  const [selectedCountry, setSelectedCountry] = useState<string>('all');
-  const [worldChannels, setWorldChannels] = useState<FamelackChannel[]>([]);
-  const [worldStatus, setWorldStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [footPoolChannels, setFootPoolChannels] = useState<FamelackChannel[]>([]);
-
-  // État des Matchs Réconciliés
-  const [liveMatches, setLiveMatches] = useState<CollectedMatch[]>([]);
-  const [upcomingMatches, setUpcomingMatches] = useState<CollectedMatch[]>([]);
-  const [finishedMatches, setFinishedMatches] = useState<CollectedMatch[]>([]);
-  const [postponedMatches, setPostponedMatches] = useState<CollectedMatch[]>([]);
-
-  const [agentAudit, setAgentAudit] = useState({
-    agent1LastRun: 0,
-    activeFeedsCount: 0,
+    return DEFAULT_WORKSPACE;
   });
+  const [saveStatus, setSaveStatus] = useState('Enregistré');
+  const [hydrated, setHydrated] = useState(false);
+  const lastSerializedRef = useRef<string>('');
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  // Discover filters
+  const [activity, setActivity] = useState('graphisme');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [preferDirect, setPreferDirect] = useState(true);
+  const [kindFilter, setKindFilter] = useState('Tous');
+  const [sortBy, setSortBy] = useState<'score' | 'name'>('score');
+  const [countryPickerOpen, setCountryPickerOpen] = useState(false);
+  const [regionFilter, setRegionFilter] = useState<RegionFilter>('Tous');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  // Modales, Player, Zapping et Notifications
-  const [playingChannel, setPlayingChannel] = useState<FamelackChannel | null>(null);
-  const [playingPlaylist, setPlayingPlaylist] = useState<FamelackChannel[]>([]);
-  const [playingMatch, setPlayingMatch] = useState<CollectedMatch | null>(null);
-  const [analyzingMatch, setAnalyzingMatch] = useState<CollectedMatch | null>(null);
-  const [notifOpen, setNotifOpen] = useState(false);
-  const [subscribedIds, setSubscribedIds] = useState<Set<string>>(() => new Set());
-  const [notifHistory, setNotifHistory] = useState<NotificationHistoryItem[]>([]);
-  const [unreadCount, setUnreadCount] = useState(0);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  // Modals & composer state
+  const [inspectingChannel, setInspectingChannel] = useState<ChannelItem | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [kitOpen, setKitOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftBody, setDraftBody] = useState('');
+  const [heroImageError, setHeroImageError] = useState(false);
 
-  // Santé des flux & Analyses
-  const [channelHealth, setChannelHealth] = useState<Record<string, ChannelHealth>>({});
-  const [matchAnalyses, setMatchAnalyses] = useState<Record<string, MatchAnalysis>>({});
+  // Toast & async checks
+  const [toast, setToast] = useState('');
+  const [accessChecks, setAccessChecks] = useState<Record<string, ChannelAccessCheck>>({});
+  const [checkingId, setCheckingId] = useState<string | null>(null);
+  const [discoverLoading, setDiscoverLoading] = useState(false);
+  const [discoverNote, setDiscoverNote] = useState('');
+  const [discoverResults, setDiscoverResults] = useState<DiscoverResult[]>([]);
 
-  // Références de verrouillage
-  const agentExecutionLock = useRef(false);
-  const pipelineAbortRef = useRef<AbortController | null>(null);
-  const notifiedKickoffsRef = useRef(new Set<string>());
-  const [collectionError, setCollectionError] = useState<string | null>(null);
-  const [collectionStale, setCollectionStale] = useState(false);
-  const liveMatchesRef = useRef<CollectedMatch[]>([]);
-  const isWatchingVideoRef = useRef(false);
-  isWatchingVideoRef.current = Boolean(playingChannel || playingMatch);
+  const countryMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const pushToast = useCallback(
-    (title: string, message: string, tone: ToastMessage['tone'] = 'info') => {
-      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      setToasts((prev) => [...prev.slice(-2), { id, title, message, tone }]);
-      window.setTimeout(() => {
-        setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 4500);
-    },
-    []
-  );
-
-  const handleUpdateHealth = useCallback((results: ChannelHealth[]) => {
-    setChannelHealth((prev) => {
-      const next = { ...prev };
-      results.forEach((r) => {
-        next[r.id] = r;
-      });
-      return next;
-    });
-  }, []);
-
-  // Formatage horaire unifié dans le fuseau sélectionné
-  const formatDateTime = useCallback(
-    (timestampMs: number) => {
-      try {
-        if (!Number.isFinite(timestampMs) || timestampMs <= 0) {
-          return { time: 'À confirmer', date: 'Date à confirmer' };
-        }
-        const d = new Date(timestampMs);
-        const timeFmt = new Intl.DateTimeFormat('fr-FR', {
-          timeZone: selectedTimezone,
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        });
-        const dateFmt = new Intl.DateTimeFormat('fr-FR', {
-          timeZone: selectedTimezone,
-          day: '2-digit',
-          month: 'short',
-        });
-        return { time: timeFmt.format(d), date: dateFmt.format(d) };
-      } catch {
-        return { time: '--:--', date: '--' };
-      }
-    },
-    [selectedTimezone]
-  );
-
-  // Collecteur matchs (mis en pause pendant la lecture vidéo pour préserver la fluidité TV)
-  const runMultiAgentPipeline = useCallback(async () => {
-    if (agentExecutionLock.current) return;
-    agentExecutionLock.current = true;
-    const controller = new AbortController();
-    pipelineAbortRef.current = controller;
-    try {
-      const raw = await runMatchCollectorAgent(controller.signal);
-      if (controller.signal.aborted) return;
-      const matches = reconcileFixtures([
-        ...raw.liveMatches,
-        ...raw.upcomingMatches,
-        ...raw.recentMatches,
-      ]).filter((m) => m.sport === 'Football');
-      const live = matches.filter((m) => m.phase === 'live');
-      setLiveMatches(live);
-      liveMatchesRef.current = live;
-      setUpcomingMatches(
-        matches
-          .filter((m) => m.phase === 'upcoming' || m.phase === 'unknown')
-          .sort((a, b) => (a.startTimeMs || Infinity) - (b.startTimeMs || Infinity))
-      );
-      setFinishedMatches(
-        matches
-          .filter((m) => m.phase === 'finished')
-          .sort((a, b) => b.startTimeMs - a.startTimeMs)
-      );
-      setPostponedMatches(
-        matches.filter((m) => ['postponed', 'cancelled', 'suspended'].includes(m.phase))
-      );
-      setCollectionError(null);
-      setCollectionStale(!!raw.stale);
-      setNowMs(Date.now());
-      setAgentAudit({
-        agent1LastRun: raw.collectedAt,
-        activeFeedsCount: raw.onlineFeedsCount,
-      });
-    } catch {
-      if (!controller.signal.aborted) {
-        setCollectionError('Actualisation indisponible. Le dernier programme reçu est conservé.');
-        setCollectionStale(true);
-      }
-    } finally {
-      if (pipelineAbortRef.current === controller) pipelineAbortRef.current = null;
-      agentExecutionLock.current = false;
-    }
-  }, []);
-
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      if (!isWatchingVideoRef.current) {
-        await runMultiAgentPipeline();
-      }
-      if (!stopped) {
-        timer = setTimeout(
-          tick,
-          document.hidden ? 120_000 : liveMatchesRef.current.length ? 45_000 : 75_000
-        );
-      }
-    };
-    void tick();
-    return () => {
-      stopped = true;
-      clearTimeout(timer);
-      pipelineAbortRef.current?.abort();
-    };
-  }, [runMultiAgentPipeline]);
-
-  // Liste légère des pays
-  useEffect(() => {
-    fetchFamelackCountries().then(setCountries).catch(() => {});
-  }, []);
-
-  // Chargement léger d'un seul pays à la fois ('fr' par défaut quand 'all')
+  // Load workspace from backend on mount
   useEffect(() => {
     let cancelled = false;
-    setWorldStatus('loading');
-    const targetCountry = selectedCountry === 'all' ? 'fr' : selectedCountry;
-    fetchFamelackChannels(targetCountry, 'all')
-      .then((list) => {
-        if (cancelled) return;
-        setWorldChannels(list);
-        setWorldStatus('ready');
+    fetch('/api/workspace', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { state?: unknown } | null) => {
+        if (cancelled || !data?.state) return;
+        try {
+          const valid = validateWorkspaceState(data.state);
+          lastSerializedRef.current = JSON.stringify(valid);
+          setWorkspace(valid);
+          try {
+            localStorage.setItem(LOCAL_STORAGE_KEY, lastSerializedRef.current);
+          } catch {
+            // Ignore storage quota
+          }
+          setSaveStatus('Enregistré');
+        } catch {
+          // Keep current state
+        }
       })
-      .catch(() => {
-        if (!cancelled) setWorldStatus('error');
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setHydrated(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [selectedCountry]);
-
-  // Map des codes pays -> noms de pays
-  const countryNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    countries.forEach((c) => map.set(c.code.toLowerCase(), c.country));
-    return map;
-  }, [countries]);
-
-  // Pool global dédupliqué (Foot/Sport + TV Monde du pays sélectionné)
-  const combinedChannels = useMemo(() => {
-    const map = new Map<string, FamelackChannel>();
-    [...footPoolChannels, ...worldChannels].forEach((ch) => {
-      if (!map.has(ch.nanoid)) map.set(ch.nanoid, ch);
-    });
-    return Array.from(map.values());
-  }, [footPoolChannels, worldChannels]);
-
-  // Maintien léger de l'horloge (1 fois/min hors modale) pour la fenêtre glissante de 5h
-  useEffect(() => {
-    const intervalMs = notifOpen ? 1000 : 60_000;
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setNowMs(now);
-      if (subscribedIds.size > 0) {
-        upcomingMatches.forEach((m) => {
-          if (
-            subscribedIds.has(m.id) &&
-            Number.isFinite(m.startTimeMs) &&
-            m.startTimeMs <= now &&
-            now - m.startTimeMs < 120_000 &&
-            !notifiedKickoffsRef.current.has(m.id)
-          ) {
-            notifiedKickoffsRef.current.add(m.id);
-            const title = `Coup d'envoi : ${m.homeTeam} vs ${m.awayTeam}`;
-            const msg = `${m.league} : la rencontre approche de son coup d'envoi.`;
-            pushToast(title, msg, 'info');
-            setUnreadCount((c) => c + 1);
-            setNotifHistory((prev) => [
-              { id: `${m.id}_${now}`, matchId: m.id, title, body: msg, timestamp: now },
-              ...prev.slice(0, 29),
-            ]);
-          }
-        });
-      }
-    }, intervalMs);
-    return () => window.clearInterval(timer);
-  }, [notifOpen, upcomingMatches, subscribedIds, pushToast]);
-
-  const normalizedGlobalQuery = useMemo(() => normalizeSearchText(globalQuery), [globalQuery]);
-  const normalizedMatchQuery = useMemo(() => normalizeSearchText(matchQuery), [matchQuery]);
-
-  // Réinitialiser la pagination des matchs lorsque la recherche ou l'onglet change
-  useEffect(() => {
-    setLiveVisible(LIVE_PAGE_SIZE);
-    setUpcomingVisible(UPCOMING_PAGE_SIZE);
-  }, [normalizedGlobalQuery, normalizedMatchQuery, matchPhaseTab]);
-
-  // Filtrage utilisateur des matchs (selon recherche globale + recherche matchs)
-  const applyUserFilters = useCallback(
-    (list: CollectedMatch[]) => {
-      const qGlobal = normalizedGlobalQuery;
-      const qMatch = normalizedMatchQuery;
-      const matchesToken = (m: CollectedMatch, q: string) =>
-        normalizeSearchText(m.homeTeam).includes(q) ||
-        normalizeSearchText(m.awayTeam).includes(q) ||
-        normalizeSearchText(m.league).includes(q) ||
-        normalizeSearchText(m.broadcasterHint ?? '').includes(q) ||
-        normalizeSearchText(m.media?.countryName ?? '').includes(q);
-
-      return list.filter((m) => {
-        if (m.sport !== 'Football') return false;
-        if (qGlobal && !matchesToken(m, qGlobal)) return false;
-        if (qMatch && !matchesToken(m, qMatch)) return false;
-        return true;
-      });
-    },
-    [normalizedGlobalQuery, normalizedMatchQuery]
-  );
-
-  const filteredLiveMatches = useMemo(() => applyUserFilters(liveMatches), [liveMatches, applyUserFilters]);
-
-  // Matchs à venir réduits aux matchs du jour dans les 5h avant le coup d'envoi
-  const filteredUpcomingMatches = useMemo(() => {
-    const todayKey = dayKeyInTz(nowMs, selectedTimezone);
-    return applyUserFilters(upcomingMatches).filter((m) => {
-      if (!Number.isFinite(m.startTimeMs) || m.startTimeMs <= 0) return false;
-      const diff = m.startTimeMs - nowMs;
-      if (diff < -KICKOFF_GRACE_MS || diff > FIVE_HOURS_MS) return false;
-      return dayKeyInTz(m.startTimeMs, selectedTimezone) === todayKey;
-    });
-  }, [upcomingMatches, applyUserFilters, nowMs, selectedTimezone]);
-
-  const filteredFinishedMatches = useMemo(
-    () => applyUserFilters(finishedMatches),
-    [finishedMatches, applyUserFilters]
-  );
-  const filteredPostponedMatches = useMemo(
-    () => applyUserFilters(postponedMatches),
-    [postponedMatches, applyUserFilters]
-  );
-
-  const visibleLiveMatches = useMemo(
-    () => filteredLiveMatches.slice(0, liveVisible),
-    [filteredLiveMatches, liveVisible]
-  );
-
-  const visibleUpcomingMatches = useMemo(
-    () => filteredUpcomingMatches.slice(0, upcomingVisible),
-    [filteredUpcomingMatches, upcomingVisible]
-  );
-
-  const matchChannelsMap = useMemo(() => {
-    const visibleMatches = [...visibleLiveMatches, ...visibleUpcomingMatches];
-    return getChannelsForMatchesMap(visibleMatches, combinedChannels, channelHealth, 12);
-  }, [visibleLiveMatches, visibleUpcomingMatches, combinedChannels, channelHealth]);
-
-  const toggleSubscribe = (id: string) => {
-    setSubscribedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) {
-        next.delete(id);
-        pushToast('Rappel retiré', 'Alerte désactivée pour ce match.', 'info');
-      } else {
-        next.add(id);
-        pushToast('Rappel programmé', 'Vous serez alerté au coup d’envoi.', 'success');
-      }
-      return next;
-    });
-  };
-
-  const isVpnTunnelActive =
-    vpnSettings.enabled &&
-    (vpnSettings.mode === 'country_relay' || vpnSettings.mode === 'custom_proxy') &&
-    Boolean(vpnSettings.activeRelay);
-
-  const handleOpenVpn = useCallback(() => setVpnOpen(true), []);
-  const handleDisableVpn = useCallback(() => {
-    setVpnSettings((prev) => {
-      const next = { ...prev, enabled: false, mode: 'direct_cloud' as const, activeRelay: null };
-      saveVpnSettings(next);
-      return next;
-    });
-    pushToast('VPN désactivé', 'Lecture rétablie en mode normal.', 'info');
-  }, [pushToast]);
-  const handleSelectPlayingChannel = useCallback((ch: FamelackChannel) => setPlayingChannel(ch), []);
-  const handleClosePlayer = useCallback(() => {
-    setPlayingChannel(null);
-    setPlayingMatch(null);
   }, []);
 
+  // Auto-save workspace changes to backend + localStorage
+  useEffect(() => {
+    if (!hydrated) return;
+    let serialized = '';
+    try {
+      const validated = validateWorkspaceState(workspace);
+      serialized = JSON.stringify(validated);
+    } catch {
+      setSaveStatus('Coordonnées à vérifier');
+      return;
+    }
+
+    if (serialized === lastSerializedRef.current) return;
+
+    try {
+      localStorage.setItem(LOCAL_STORAGE_KEY, serialized);
+    } catch {
+      // Ignore storage error
+    }
+
+    setSaveStatus('Enregistrement…');
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch('/api/workspace', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: workspace }),
+        });
+        if (res.ok) {
+          lastSerializedRef.current = serialized;
+          setSaveStatus('Enregistré');
+        } else {
+          setSaveStatus('Enregistré localement');
+        }
+      } catch {
+        setSaveStatus('Enregistré localement');
+      }
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [workspace, hydrated]);
+
+  // Close country picker on outside click or Escape
+  useEffect(() => {
+    if (!countryPickerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCountryPickerOpen(false);
+    };
+    const onPointerDown = (e: MouseEvent) => {
+      if (countryMenuRef.current && !countryMenuRef.current.contains(e.target as Node)) {
+        setCountryPickerOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('mousedown', onPointerDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('mousedown', onPointerDown);
+    };
+  }, [countryPickerOpen]);
+
+  // Toast timeout
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(''), 5500);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  const channelKinds = useMemo(
+    () => Array.from(new Set(CHANNELS.map((ch) => ch.kind))),
+    []
+  );
+
+  const filteredChannels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return CHANNELS.filter((ch) => matchesMarkets(ch, workspace.markets))
+      .filter((ch) => !preferDirect || ch.contact !== 'restricted')
+      .filter((ch) => kindFilter === 'Tous' || ch.kind === kindFilter)
+      .filter((ch) => {
+        if (!q) return true;
+        const haystack = [
+          ch.name,
+          ch.kind,
+          ch.notes,
+          ...ch.countries.map(getCountryName),
+        ]
+          .join(' ')
+          .toLowerCase();
+        return haystack.includes(q);
+      })
+      .sort((a, b) => {
+        if (sortBy === 'name') return a.name.localeCompare(b.name);
+        return (
+          scoreChannel(b, activity, workspace.markets, preferDirect).total -
+          scoreChannel(a, activity, workspace.markets, preferDirect).total
+        );
+      });
+  }, [workspace.markets, preferDirect, kindFilter, searchQuery, sortBy, activity]);
+
+  const selectedChannels = useMemo(
+    () => CHANNELS.filter((ch) => selectedIds.includes(ch.id)),
+    [selectedIds]
+  );
+
+  const marketsLabel = useMemo(
+    () => workspace.markets.map(getCountryName).join(', '),
+    [workspace.markets]
+  );
+
+  const contactLinks = useMemo(
+    () => buildContactLinks(workspace.contact, draftTitle, marketsLabel),
+    [workspace.contact, draftTitle, marketsLabel]
+  );
+  const configuredContactsCount =
+    Number(Boolean(contactLinks.whatsapp)) + Number(Boolean(contactLinks.email));
+  const hasAnyContact = configuredContactsCount > 0;
+
+  const toggleMarket = useCallback((code: string) => {
+    setWorkspace((prev) => {
+      const exists = prev.markets.includes(code);
+      if (exists && prev.markets.length <= 1) return prev;
+      const nextMarkets = exists
+        ? prev.markets.filter((m) => m !== code)
+        : [...prev.markets, code];
+      return { ...prev, markets: nextMarkets };
+    });
+  }, []);
+
+  const toggleSelectChannel = useCallback((id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  }, []);
+
+  const switchTab = (tab: TabId) => {
+    setActiveTab(tab);
+    setMobileMenuOpen(false);
+  };
+
+  const openNewCampaign = () => {
+    setDraftTitle('');
+    setDraftBody('');
+    setComposerOpen(true);
+  };
+
+  const handleCopyDraft = async () => {
+    const text = [draftTitle, draftBody].filter(Boolean).join('\n\n');
+    try {
+      await navigator.clipboard.writeText(text);
+      setToast('Texte copié dans le presse-papiers.');
+    } catch {
+      setToast('Copie indisponible. Sélectionnez et copiez votre texte manuellement.');
+    }
+  };
+
+  const handleSaveDraft = () => {
+    if (!draftTitle.trim() || !draftBody.trim()) {
+      setToast('Complétez le titre et le texte de votre annonce.');
+      return;
+    }
+    const newDraft: CampaignDraft = {
+      id: crypto.randomUUID(),
+      title: draftTitle.trim(),
+      body: draftBody.trim(),
+      countries: [...workspace.markets],
+      platforms: [...selectedIds],
+      at: new Date().toISOString(),
+    };
+    setWorkspace((prev) => ({
+      ...prev,
+      campaigns: [newDraft, ...prev.campaigns].slice(0, 30),
+    }));
+    setComposerOpen(false);
+    setToast('Brouillon ajouté à vos campagnes.');
+  };
+
+  const buildKitText = () => {
+    const contactLines = [
+      contactLinks.whatsapp ? `WhatsApp : ${contactLinks.whatsapp}` : '',
+      contactLinks.email ? `E-mail : ${workspace.contact.email}` : '',
+      sanitizeHttpUrl(workspace.contact.portfolio)
+        ? `Portfolio : ${sanitizeHttpUrl(workspace.contact.portfolio)}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const destLines = selectedChannels
+      .map(
+        (ch) =>
+          `- ${ch.name} (${ch.url})\n  Dépôt : ${ch.method}\n  Contact : ${ch.contactNote}\n  Source : ${ch.source}`
+      )
+      .join('\n\n');
+
+    return [
+      workspace.contact.brand || 'GLORY GRAPHIC',
+      '='.repeat(40),
+      `TITRE : ${draftTitle}`,
+      '',
+      draftBody,
+      '',
+      `PAYS CIBLÉS : ${marketsLabel}`,
+      '',
+      'CONTACT :',
+      contactLines || 'À configurer dans Mes contacts',
+      '',
+      'DESTINATIONS :',
+      destLines || 'Aucune destination sélectionnée',
+      '',
+      'NOTE : Kit de préparation uniquement. Aucune publication automatique effectuée.',
+    ].join('\n');
+  };
+
+  const handleExportKit = () => {
+    if (!draftTitle.trim() || !draftBody.trim()) {
+      setKitOpen(false);
+      setComposerOpen(true);
+      setToast('Complétez votre annonce avant l’export.');
+      return;
+    }
+    if (!hasAnyContact) {
+      setKitOpen(false);
+      setActiveTab('contacts');
+      setToast('Ajoutez un e-mail ou un numéro WhatsApp valide.');
+      return;
+    }
+    downloadFile('GLORY_Pub_kit_diffusion.txt', buildKitText());
+    setToast('Kit exporté. Aucune annonce n’a été publiée automatiquement.');
+  };
+
+  const handleExportComparison = () => {
+    const text = selectedChannels
+      .map(
+        (ch) =>
+          `${ch.name}\n${ch.url}\nContact : ${ch.contactNote}\nDépôt : ${ch.method}\nCoût : ${ch.cost}\nAutomatisation : ${ch.automation}\nFréquentation : non renseignée\nSource : ${ch.source}\n`
+      )
+      .join('\n---\n\n');
+    downloadFile('GLORY_Pub_comparatif.txt', text);
+    setToast('Comparatif exporté.');
+  };
+
+  const handleExportContactHtml = () => {
+    if (!hasAnyContact) return;
+    const esc = (s: string) =>
+      s.replace(/[&<>"']/g, (ch) =>
+        ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] ?? ch)
+      );
+    const portfolio = sanitizeHttpUrl(workspace.contact.portfolio);
+    const html = `<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(workspace.contact.brand)} — contact</title><style>body{margin:0;background:#f7f9fc;font:17px system-ui,-apple-system,sans-serif;color:#0f172a;display:grid;min-height:100vh;place-items:center}main{background:#fff;border:1px solid #e2e8f0;padding:40px;border-radius:18px;max-width:500px;width:calc(100% - 32px);margin:20px}h1{margin-top:0;font-size:26px}a{display:block;background:#1d4ed8;color:#fff;padding:14px 18px;margin:12px 0;border-radius:10px;text-decoration:none;font-weight:600;text-align:center}a.wa{background:#15803d}a.sec{background:#fff;color:#0f172a;border:1px solid #cbd5e1}</style><main><h1>${esc(workspace.contact.brand)}</h1><p>Parlons de votre projet.</p>${contactLinks.whatsapp ? `<a class="wa" href="${esc(contactLinks.whatsapp)}">Me contacter sur WhatsApp</a>` : ''}${contactLinks.email ? `<a href="${esc(contactLinks.email)}">M’écrire par e-mail</a>` : ''}${portfolio ? `<a class="sec" href="${esc(portfolio)}">Voir mon portfolio</a>` : ''}<p style="color:#64748b;font-size:14px;margin-top:24px">Basé au ${esc(getCountryName(workspace.contact.home))} · À distance</p></main></html>`;
+    downloadFile('GLORY_GRAPHIC_contact.html', html, 'text/html;charset=utf-8');
+    setToast('Fiche contact HTML exportée. Hébergez ce fichier pour disposer d’un lien public.');
+  };
+
+  const handleCheckAccess = async (channel: ChannelItem) => {
+    setCheckingId(channel.id);
+    try {
+      const res = await fetch('/api/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: channel.id }),
+      });
+      const data = (await res.json()) as Partial<ChannelAccessCheck> & { error?: string };
+      if (!res.ok) throw new Error(data.error || 'Vérification indisponible.');
+      if (!data.state || !data.at || !data.message) {
+        throw new Error('Réponse de vérification invalide.');
+      }
+      setAccessChecks((prev) => ({
+        ...prev,
+        [channel.id]: {
+          state: data.state as 'accessible' | 'review',
+          statusCode: data.statusCode,
+          at: data.at as string,
+          message: data.message as string,
+        },
+      }));
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Vérification indisponible.');
+    } finally {
+      setCheckingId(null);
+    }
+  };
+
+  const handleDiscover = async () => {
+    setDiscoverLoading(true);
+    setDiscoverNote('');
+    try {
+      const res = await fetch('/api/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: searchQuery.trim() || activity,
+          country: workspace.markets[0] || 'FR',
+        }),
+      });
+      const data = (await res.json()) as {
+        results?: DiscoverResult[];
+        note?: string;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Recherche indisponible.');
+      const validResults = Array.isArray(data.results)
+        ? data.results.filter(
+            (r) =>
+              typeof r.title === 'string' &&
+              typeof r.description === 'string' &&
+              Boolean(sanitizeHttpUrl(r.url))
+          )
+        : [];
+      setDiscoverResults(validResults);
+      setDiscoverNote(data.note || 'Sources découvertes : conditions à vérifier.');
+    } catch (err) {
+      setDiscoverNote(err instanceof Error ? err.message : 'Recherche indisponible.');
+    } finally {
+      setDiscoverLoading(false);
+    }
+  };
+
+  const navItems: Array<{ id: TabId; label: string; icon: typeof Compass }> = [
+    { id: 'discover', label: 'Explorer les canaux', icon: Compass },
+    { id: 'campaigns', label: 'Mes campagnes', icon: FolderOpen },
+    { id: 'contacts', label: 'Mes contacts', icon: MessageCircle },
+    { id: 'connections', label: 'Connexions', icon: Plug },
+  ];
+
   return (
-    <div
-      id="top"
-      className="min-h-screen bg-[#070a10] text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black"
-    >
-      {/* ===== EN-TÊTE DU SITE (sans backdrop-blur pour éviter les gels sur Smart TV) ===== */}
-      <header className="sticky top-0 z-40 bg-[#070a10] border-b border-white/10 px-3 sm:px-6 py-2.5">
-        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 lg:gap-6">
-          <div className="flex items-center justify-between gap-4 min-w-0">
+    <div className="min-h-screen bg-[#F7F9FC] text-slate-900 flex">
+      {/* Mobile Sidebar Backdrop */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-900/40 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Left Sidebar Navigation */}
+      <aside
+        className={`fixed lg:sticky top-0 left-0 z-40 h-screen w-64 bg-white border-r border-slate-200 flex flex-col justify-between p-5 shrink-0 smooth-transition ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
+        <div className="space-y-6">
+          <div className="flex items-center justify-between gap-2">
             <a
               href="#top"
-              className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none rounded"
+              onClick={(e) => {
+                e.preventDefault();
+                switchTab('discover');
+              }}
+              className="flex items-center gap-2.5 text-lg font-display font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
             >
-              <IdentityImage
-                src="/glorygraphic-logo.png"
-                label="GLORY GRAPHIC"
-                className="w-9 h-9 sm:w-10 sm:h-10 bg-white p-1"
-              />
+              <span className="w-8 h-8 rounded-lg bg-blue-700 text-white flex items-center justify-center">
+                <Earth className="w-4 h-4" />
+              </span>
               <span>
-                GLORY<span className="text-cyan-400">GRAPHIC</span> TV
+                GLORY <span className="font-normal text-blue-700">Pub</span>
               </span>
             </a>
-
-            <nav className="hidden md:flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-300">
-              <a
-                href="#chaines"
-                className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-cyan-300 transition whitespace-nowrap shrink-0"
-              >
-                TV Monde & Sport
-              </a>
-              <a
-                href="#matchs"
-                className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0"
-              >
-                Matchs
-              </a>
-              <a
-                href="#portails"
-                className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-white transition whitespace-nowrap shrink-0"
-              >
-                Sites Foot
-              </a>
-            </nav>
-          </div>
-
-          {/* Contrôles droite : VPN, Fuseau, Actualiser */}
-          <div className="flex items-center gap-2 overflow-x-auto scroll-fluid no-scrollbar pb-0.5 lg:pb-0 shrink-0">
-            <button
-              type="button"
-              onClick={() => setVpnOpen(true)}
-              className={`min-h-10 px-3 rounded-lg border text-xs font-semibold transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none ${
-                isVpnTunnelActive
-                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/25'
-                  : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
-                    ? 'bg-cyan-500/15 border-cyan-400/50 text-cyan-200 hover:bg-cyan-500/25'
-                    : 'bg-[#111722] hover:bg-white/10 border-white/15 text-slate-100'
-              }`}
-              title="Ouvrir les paramètres VPN & choix du pays"
-            >
-              <span className="flex items-center gap-1.5">
-                {isVpnTunnelActive ? (
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" strokeWidth={2.2} />
-                ) : (
-                  <Shield className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
-                )}
-                <span>{formatVpnBadgeLabel(vpnSettings)}</span>
-              </span>
-            </button>
-
-            <div className="flex items-center gap-1.5 min-h-10 bg-[#111722] border border-white/15 rounded-lg px-2.5 text-xs shrink-0">
-              <Clock className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
-              <select
-                value={selectedTimezone}
-                onChange={(e) => handleTimezoneChange(e.target.value)}
-                aria-label="Fuseau horaire"
-                className="bg-transparent text-slate-100 font-mono text-xs outline-none cursor-pointer max-w-[140px] sm:max-w-[200px]"
-              >
-                {SUPPORTED_TIMEZONES.map((tz) => (
-                  <option key={tz.value} value={tz.value} className="bg-slate-900 text-white">
-                    {tz.label}
-                  </option>
-                ))}
-              </select>
-            </div>
 
             <button
               type="button"
-              onClick={() => void runMultiAgentPipeline()}
-              className="min-h-10 px-3 rounded-lg bg-white/5 hover:bg-white/10 border border-white/15 text-xs font-semibold text-cyan-300 transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-              title="Actualiser immédiatement les programmes"
+              onClick={() => setMobileMenuOpen(false)}
+              aria-label="Fermer le menu"
+              className="lg:hidden w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100"
             >
-              <span className="flex items-center gap-1.5">
-                <RefreshCw className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-                <span className="hidden sm:inline">Actualiser</span>
-              </span>
+              <X className="w-4 h-4" />
             </button>
           </div>
 
-          {/* Rail de navigation fluide pour smartphone */}
-          <nav className="flex md:hidden items-center gap-1.5 text-xs font-semibold text-slate-200 overflow-x-auto scroll-fluid no-scrollbar pt-0.5">
-            <a
-              href="#chaines"
-              className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-cyan-300 whitespace-nowrap shrink-0"
-            >
-              TV Monde & Sport
-            </a>
-            <a
-              href="#matchs"
-              className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0"
-            >
-              Matchs
-            </a>
-            <a
-              href="#portails"
-              className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-white whitespace-nowrap shrink-0"
-            >
-              Sites Foot
-            </a>
+          <div className="pt-4 border-t border-slate-100">
+            <p className="text-xs font-medium text-slate-400 mb-1">Activité active</p>
+            <p className="text-sm font-semibold text-slate-900 truncate">
+              {workspace.contact.brand || 'GLORY GRAPHIC'}
+            </p>
+            <p className="text-xs text-slate-500 mt-0.5 truncate">
+              {getCountryFlag(workspace.contact.home)} {getCountryName(workspace.contact.home)}
+            </p>
+          </div>
+
+          <nav aria-label="Navigation principale" className="space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => switchTab(item.id)}
+                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-lg text-sm font-medium whitespace-nowrap smooth-transition ${
+                    isActive
+                      ? 'bg-blue-50 text-blue-800 font-semibold'
+                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon
+                      className={`w-4 h-4 shrink-0 ${
+                        isActive ? 'text-blue-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.id === 'campaigns' && workspace.campaigns.length > 0 && (
+                    <span className="font-mono-tabular text-xs text-slate-500">
+                      {workspace.campaigns.length}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </nav>
         </div>
-      </header>
 
-      <main className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-8 flex-1">
-        {/* BARRE DE RECHERCHE RAPIDE */}
-        <section className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="relative flex-1 min-w-0">
-            <Search
-              className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-              strokeWidth={2.2}
-            />
-            <input
-              type="search"
-              value={globalQuery}
-              onChange={(e) => setGlobalQuery(e.target.value)}
-              placeholder="Rechercher une chaîne (beIN, Canal+…), un pays (France, Bénin…), un match…"
-              aria-label="Recherche globale chaînes, pays et matchs"
-              className="w-full min-h-11 bg-[#0e1422] border border-white/15 focus:border-cyan-400/70 rounded-xl pl-10 pr-4 text-sm text-white placeholder:text-slate-500 outline-none"
-            />
-          </div>
-
+        <div className="pt-5 border-t border-slate-100 space-y-2">
+          <p className="text-xs font-semibold text-slate-800">Du Bénin au monde.</p>
+          <p className="text-xs text-slate-500 leading-relaxed">
+            Vos coordonnées restent les mêmes ; vos horizons s’élargissent.
+          </p>
           <button
             type="button"
-            onClick={() => {
-              setUnreadCount(0);
-              setNotifOpen(true);
-            }}
-            className="min-h-11 px-4 rounded-xl bg-[#0e1422] hover:bg-white/10 border border-white/15 text-xs sm:text-sm font-semibold text-slate-100 transition whitespace-nowrap shrink-0 focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
+            onClick={() => switchTab('contacts')}
+            className="text-xs font-semibold text-blue-700 hover:underline pt-1 inline-block"
           >
-            <span className="flex items-center justify-center gap-2">
-              <Bell className="w-4 h-4 text-cyan-400 shrink-0" strokeWidth={2.2} />
-              <span>Rappels coup d’envoi</span>
-              {unreadCount > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-cyan-400 text-[#0A0E14] text-[10px] font-bold">
-                  {unreadCount}
-                </span>
-              )}
-            </span>
+            Configurer mes contacts
           </button>
-        </section>
+        </div>
+      </aside>
 
-        {/* ACCÈS RAPIDE UNIFIÉ (3 CARTES ESSENTIELLES) */}
-        <section aria-label="Accès rapide" className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-3.5">
-          <a
-            href="#chaines"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-cyan-400/35 hover:border-cyan-400/70 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
-          >
-            <span className="text-xs font-bold text-cyan-300 flex items-center gap-2">
-              <Tv className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-              <span>TV Monde, Zone Foot & Sport</span>
-            </span>
-            <p className="text-sm sm:text-base font-extrabold text-white">
-              {combinedChannels.length > 0
-                ? `${combinedChannels.length.toLocaleString('fr-FR')} chaînes uniques`
-                : '2 000+ chaînes en direct'}
-            </p>
-            <p className="text-xs text-slate-400 truncate">
-              Pays, langues & sports réunis en une palette
-            </p>
-          </a>
-
-          <a
-            href="#matchs"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/12 hover:border-cyan-400/50 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
-          >
-            <span className="text-xs font-bold text-amber-300 flex items-center gap-2">
-              <Trophy className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-              <span>Programme Matchs</span>
-            </span>
-            <p className="text-sm sm:text-base font-extrabold text-white">
-              {filteredLiveMatches.length} en direct · {filteredUpcomingMatches.length} à venir (≤ 5h)
-            </p>
-            <p className="text-xs text-slate-400 truncate">Matchs du jour (≤ 5h) & direct filtrable</p>
-          </a>
-
-          <button
-            type="button"
-            onClick={() => setVpnOpen(true)}
-            className={`block w-full text-left rounded-xl p-4 border transition ${
-              isVpnTunnelActive
-                ? 'bg-emerald-950/35 hover:bg-emerald-950/50 border-emerald-400/50'
-                : 'bg-[#0e1422] hover:bg-[#141c2f] border-white/12 hover:border-cyan-400/50'
-            }`}
-          >
-            <div className="flex flex-col justify-between gap-1.5">
-              <span className="text-xs font-bold text-emerald-300 flex items-center gap-2">
-                {isVpnTunnelActive ? (
-                  <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-                ) : (
-                  <Shield className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-                )}
-                <span>VPN & IP par Pays</span>
+      {/* Main Content Area */}
+      <div className="flex-1 min-w-0 flex flex-col">
+        {/* Top Bar Contract: Breadcrumb on left + Save note & 1 Primary CTA on right */}
+        <header className="sticky top-0 z-30 h-16 bg-white border-b border-slate-200 px-5 sm:px-8 flex items-center justify-between gap-8">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              aria-label="Ouvrir le menu"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden w-9 h-9 -ml-2 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="flex items-center gap-1.5 text-sm min-w-0">
+              <span className="text-slate-500 whitespace-nowrap shrink-0 hidden sm:inline">
+                Mon espace
               </span>
-              <p className="text-sm sm:text-base font-extrabold text-white truncate">
-                {isVpnTunnelActive && vpnSettings.activeRelay
-                  ? `${flagEmoji(vpnSettings.activeRelay.countryCode)} ${vpnSettings.activeRelay.countryName}`
-                  : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
-                    ? 'VPN Appareil actif'
-                    : 'Désactivé (Mode normal)'}
-              </p>
-              <p className="text-xs text-slate-400 truncate">
-                {isVpnTunnelActive && vpnSettings.activeRelay
-                  ? `IP : ${vpnSettings.activeRelay.exitIp}`
-                  : 'Cliquer pour activer un pays'}
-              </p>
-            </div>
-          </button>
-        </section>
-
-        {/* ===== PALETTE UNIFIÉE : TV MONDE + ZONE FOOT + CHAÎNES SPORT ===== */}
-        <UnifiedChannelsPalette
-          globalQuery={globalQuery}
-          countries={countries}
-          countryNameMap={countryNameMap}
-          selectedCountry={selectedCountry}
-          onChangeCountry={setSelectedCountry}
-          worldChannels={worldChannels}
-          worldStatus={worldStatus}
-          channelHealth={channelHealth}
-          onUpdateHealth={handleUpdateHealth}
-          onSelectChannel={(ch, playlist) => {
-            setPlayingMatch(null);
-            setPlayingPlaylist(playlist);
-            setPlayingChannel(ch);
-          }}
-          onFootChannelsLoaded={setFootPoolChannels}
-        />
-
-        {/* ===== PROGRAMME & MATCHS EN DIRECT ===== */}
-        <section id="matchs" className="scroll-mt-20 space-y-5 pt-4 border-t border-white/10">
-          <div className="flex items-end justify-between gap-4 flex-wrap">
-            <div>
-              <h2 className="text-xl sm:text-2xl font-display font-bold text-white flex items-center gap-2.5">
-                <Trophy className="w-5 h-5 sm:w-6 sm:h-6 text-cyan-400 shrink-0" />
-                <span>Programme & Matchs en Direct ({currentTzMeta.short})</span>
-              </h2>
-              <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                Dernier programme reçu :{' '}
-                {agentAudit.agent1LastRun
-                  ? new Date(agentAudit.agent1LastRun).toLocaleTimeString('fr-FR', {
-                      timeZone: selectedTimezone,
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })
-                  : 'en attente'}
-                {collectionStale && (
-                  <span className="text-amber-300 ml-2">Données partielles ou anciennes</span>
-                )}
-                {collectionError && (
-                  <span role="alert" className="text-amber-300 ml-2">
-                    {collectionError}
-                  </span>
-                )}
-              </p>
-            </div>
-
-            <div className="flex bg-[#0e1422] border border-white/15 rounded-lg p-1 gap-1 overflow-x-auto scroll-fluid no-scrollbar max-w-full">
-              <button
-                type="button"
-                onClick={() => setMatchPhaseTab('all')}
-                className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                  matchPhaseTab === 'all' ? 'bg-white/20 text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Tous
-              </button>
-              <button
-                type="button"
-                onClick={() => setMatchPhaseTab('live')}
-                className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                  matchPhaseTab === 'live'
-                    ? 'bg-red-500/20 text-red-300 border border-red-500/40'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                En direct ({filteredLiveMatches.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setMatchPhaseTab('upcoming')}
-                className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                  matchPhaseTab === 'upcoming'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                À venir ≤ 5h ({filteredUpcomingMatches.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setMatchPhaseTab('finished')}
-                className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                  matchPhaseTab === 'finished' ? 'bg-slate-700 text-white' : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Terminés ({filteredFinishedMatches.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setMatchPhaseTab('postponed')}
-                className={`min-h-9 px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition ${
-                  matchPhaseTab === 'postponed'
-                    ? 'bg-amber-600/30 text-amber-200'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Reportés ({filteredPostponedMatches.length})
-              </button>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0 hidden sm:inline" />
+              <strong className="font-semibold text-slate-900 truncate">
+                {TAB_LABELS[activeTab]}
+              </strong>
             </div>
           </div>
 
-          {/* Barre de recherche dédiée pour filtrer les matchs en direct et à venir */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-[#0e1422] border border-white/10 rounded-xl p-2.5 sm:p-3">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                strokeWidth={2.2}
-              />
-              <input
-                type="search"
-                value={matchQuery}
-                onChange={(e) => setMatchQuery(e.target.value)}
-                placeholder="Filtrer les matchs en direct ou du jour (équipe, ligue, pays)…"
-                aria-label="Filtrer les matchs en direct et à venir"
-                className="w-full min-h-10 bg-[#111722] border border-white/15 focus:border-cyan-400/70 rounded-lg pl-9 pr-3 text-xs sm:text-sm text-white placeholder:text-slate-500 outline-none"
-              />
-            </div>
-            <p className="text-xs text-slate-400 whitespace-nowrap shrink-0 px-1">
-              Affichage :{' '}
-              <span className="text-red-300 font-semibold font-mono-tabular">
-                {visibleLiveMatches.length}/{filteredLiveMatches.length} direct
-              </span>
-              {' · '}
-              <span className="text-amber-300 font-semibold font-mono-tabular">
-                {visibleUpcomingMatches.length}/{filteredUpcomingMatches.length} à venir (≤ 5h)
-              </span>
-            </p>
+          <div className="flex items-center gap-5 shrink-0">
+            <span className="hidden md:inline text-xs text-slate-500 whitespace-nowrap">
+              {saveStatus}
+            </span>
+            <button
+              type="button"
+              onClick={openNewCampaign}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-semibold hover:bg-blue-800 whitespace-nowrap shrink-0 smooth-transition"
+            >
+              <Plus className="w-4 h-4 shrink-0" />
+              <span>Nouvelle campagne</span>
+            </button>
           </div>
+        </header>
 
-          {!liveMatches.length &&
-            !upcomingMatches.length &&
-            !finishedMatches.length &&
-            !postponedMatches.length && (
-              <p className="text-slate-400">
-                {collectionError ||
-                  (agentAudit.agent1LastRun
-                    ? 'Aucune rencontre retournée par les fournisseurs pour ce programme.'
-                    : 'Chargement du programme…')}
-              </p>
-            )}
+        <main className="flex-1 w-full max-w-6xl mx-auto px-5 sm:px-8 py-8 pb-24 space-y-10">
+          {activeTab === 'discover' && (
+            <>
+              {/* Hero Split */}
+              <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+                <div className="lg:col-span-6 flex flex-col justify-center space-y-5 py-2">
+                  <p className="text-sm font-medium text-blue-700">Audience internationale</p>
+                  <h1 className="text-4xl sm:text-5xl font-bold text-slate-900 tracking-tight leading-[1.1] text-balance">
+                    Vos clients peuvent être{' '}
+                    <span className="text-blue-700">partout.</span>
+                  </h1>
+                  <p className="text-base text-slate-600 leading-relaxed max-w-xl">
+                    Trouvez les bons espaces, comparez vos options et préparez une annonce claire qui donne envie de vous contacter directement.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 text-sm text-slate-600">
+                    <span className="inline-flex items-center gap-2">
+                      <Earth className="w-4 h-4 text-blue-700 shrink-0" />
+                      <span>Europe, Amériques, Afrique</span>
+                    </span>
+                    <span aria-hidden="true" className="text-slate-300">
+                      ·
+                    </span>
+                    <span className="inline-flex items-center gap-2">
+                      <MessageCircle className="w-4 h-4 text-emerald-700 shrink-0" />
+                      <span>WhatsApp et e-mail</span>
+                    </span>
+                  </div>
+                </div>
 
-          {matchPhaseTab === 'upcoming' && upcomingMatches.length > 0 && filteredUpcomingMatches.length === 0 && (
-            <p className="text-sm text-slate-400 bg-[#0e1422] border border-white/10 rounded-xl p-4">
-              Aucun match prévu dans les 5 prochaines heures aujourd’hui.
-            </p>
-          )}
+                <div className="lg:col-span-6 relative rounded-2xl overflow-hidden border border-slate-200 bg-slate-100 min-h-[260px] lg:min-h-[320px]">
+                  {!heroImageError ? (
+                    <img
+                      src="/src/assets/images/hero_global_studio_1796308151217.jpg"
+                      alt="Bureau de studio créatif international GLORY Pub"
+                      referrerPolicy="no-referrer"
+                      onError={() => setHeroImageError(true)}
+                      className="w-full h-full object-cover lg:absolute lg:inset-0"
+                    />
+                  ) : (
+                    <div className="w-full h-full bg-gradient-to-br from-slate-200 via-slate-100 to-blue-100" />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-900/25 to-transparent" />
+                  <div className="absolute bottom-0 inset-x-0 p-5 sm:p-6 text-white space-y-1.5">
+                    <p className="text-xs text-white/85">
+                      🇫🇷 France · 🇨🇦 Canada · 🇧🇯 Bénin
+                    </p>
+                    <p className="text-base font-semibold leading-snug">
+                      Un contact direct, où que soit votre client.
+                    </p>
+                  </div>
+                </div>
+              </section>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 sm:gap-4">
-            {/* 1. EN DIRECT (réduit par lot suivant selon la recherche) */}
-            {(matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
-              visibleLiveMatches.map((m) => {
-                const verifiedChannels = matchChannelsMap[m.id] ?? [];
-                const hasStream = verifiedChannels.length > 0;
-                return (
-                  <article
-                    key={m.id}
-                    tabIndex={0}
-                    className="bg-[#0e1422] border border-white/10 hover:border-cyan-400/50 rounded-xl p-4 flex flex-col justify-between transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between text-xs mb-2 gap-2">
-                        <span className="font-mono text-cyan-400 font-bold uppercase truncate">
-                          <span className="inline-flex items-center gap-2">
-                            <IdentityImage
-                              src={m.media?.competitionLogo}
-                              label={m.league}
-                              className="w-6 h-6"
-                            />
-                            {m.media?.countryFlag ? (
-                              <IdentityImage
-                                src={m.media.countryFlag}
-                                label={m.media.countryName || 'Pays'}
-                                className="w-5 h-4"
-                              />
-                            ) : m.media?.countryCode ? (
-                              <span>{flagEmoji(m.media.countryCode)}</span>
-                            ) : null}
-                            {m.sport} · {m.league}
-                          </span>
-                        </span>
-                        <span className="text-[11px] font-bold uppercase text-red-400 shrink-0">
-                          {m.stale ? 'Données anciennes' : m.statusDetail || 'EN DIRECT'}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 py-2">
-                        <span className="font-bold text-sm text-white flex-1">
-                          <span className="inline-flex items-center gap-2">
-                            <IdentityImage src={m.media?.homeLogo} label={m.homeTeam} />
-                            {m.homeTeam}
-                          </span>
-                        </span>
-                        <span className="font-mono text-xl font-black text-cyan-300 bg-white/5 px-2.5 py-1 rounded-lg border border-white/5">
-                          {m.homeScore || '—'} - {m.awayScore || '—'}
-                        </span>
-                        <span className="font-bold text-sm text-white flex-1 text-right">
-                          <span className="inline-flex items-center justify-end gap-2">
-                            {m.awayTeam}
-                            <IdentityImage src={m.media?.awayLogo} label={m.awayTeam} />
-                          </span>
-                        </span>
-                      </div>
-
-                      <div className="mt-2 text-xs text-slate-400">
-                        <span className="text-slate-500 font-medium">Diffuseur : </span>
-                        <span>{m.broadcasterHint || 'À confirmer'}</span>
-                      </div>
-                    </div>
-
-                    <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between gap-2">
-                      {hasStream ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPlayingMatch(m);
-                            setPlayingPlaylist(verifiedChannels);
-                            setPlayingChannel(verifiedChannels[0]);
-                          }}
-                          className="flex-1 bg-cyan-400 hover:bg-cyan-300 text-black text-xs font-bold py-2 px-3 rounded-lg transition"
-                        >
-                          <span className="flex items-center justify-center gap-2">
-                            <Play className="w-4 h-4 fill-current shrink-0" />
-                            <span className="truncate">Lire ({verifiedChannels[0]?.name})</span>
-                          </span>
-                        </button>
-                      ) : (
-                        <div className="flex-1 text-[11px] text-slate-500 font-mono flex items-center gap-1.5">
-                          <Info className="w-4 h-4 text-slate-400 shrink-0" />
-                          <span>Aucune source confirmée.</span>
-                        </div>
-                      )}
-
-                      {m.id.startsWith('fm_') && (
-                        <button
-                          type="button"
-                          onClick={() => setAnalyzingMatch(m)}
-                          className="px-2.5 py-2 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-200 shrink-0"
-                          title="Statistiques & analyse"
-                        >
-                          <span className="flex items-center justify-center">
-                            <BarChart3 className="w-4 h-4 text-cyan-400" />
-                          </span>
-                        </button>
-                      )}
-                    </div>
-                    <MatchVideoSearch match={m} />
-                  </article>
-                );
-              })}
-
-            {/* 2. À VENIR (matchs du jour dans les 5h avant le coup d'envoi) */}
-            {(matchPhaseTab === 'all' || matchPhaseTab === 'upcoming') &&
-              visibleUpcomingMatches.map((m) => {
-                const { time, date } = formatDateTime(m.startTimeMs);
-                const sub = subscribedIds.has(m.id);
-                const verifiedChannels = matchChannelsMap[m.id] ?? [];
-                return (
-                  <article
-                    key={m.id}
-                    tabIndex={0}
-                    className="bg-[#0e1422] border border-white/10 hover:border-cyan-400/40 rounded-xl p-4 flex flex-col justify-between transition focus-visible:ring-2 focus-visible:ring-cyan-400 focus-visible:outline-none"
-                  >
-                    <div>
-                      <div className="flex items-center justify-between text-xs mb-2 gap-2">
-                        <span className="font-mono text-slate-400 font-bold uppercase truncate">
-                          <span className="inline-flex items-center gap-2">
-                            <IdentityImage
-                              src={m.media?.competitionLogo}
-                              label={m.league}
-                              className="w-6 h-6"
-                            />
-                            {m.media?.countryFlag ? (
-                              <IdentityImage
-                                src={m.media.countryFlag}
-                                label={m.media.countryName || 'Pays'}
-                                className="w-5 h-4"
-                              />
-                            ) : m.media?.countryCode ? (
-                              <span>{flagEmoji(m.media.countryCode)}</span>
-                            ) : null}
-                            {m.sport} · {m.league}
-                          </span>
-                        </span>
-                        <span className="text-[11px] font-bold text-amber-300 shrink-0 font-mono-tabular">
-                          {date} · {time}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 py-2">
-                        <span className="font-bold text-sm text-white flex-1">
-                          <span className="inline-flex items-center gap-2">
-                            <IdentityImage src={m.media?.homeLogo} label={m.homeTeam} />
-                            {m.homeTeam}
-                          </span>
-                        </span>
-                        <span className="font-mono text-xs text-slate-500 font-bold">VS</span>
-                        <span className="font-bold text-sm text-white flex-1 text-right">
-                          <span className="inline-flex items-center justify-end gap-2">
-                            {m.awayTeam}
-                            <IdentityImage src={m.media?.awayLogo} label={m.awayTeam} />
-                          </span>
-                        </span>
-                      </div>
-
-                      <div className="mt-2 text-xs text-slate-400">
-                        <span className="text-slate-500 font-medium">Diffuseur : </span>
-                        <span>{m.broadcasterHint || 'À confirmer'}</span>
-                      </div>
-                    </div>
-
-                    <div className="mt-4 pt-3 border-t border-white/5 flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-500 font-mono truncate">
-                        {verifiedChannels.length
-                          ? `Source (${verifiedChannels[0].name})`
-                          : 'Source à confirmer'}
+              {/* 3-Column KPI Strip */}
+              <section
+                aria-label="Synthèse de votre ciblage"
+                className="bg-white border border-slate-200 rounded-xl grid grid-cols-1 md:grid-cols-3 divide-y md:divide-y-0 md:divide-x divide-slate-200"
+              >
+                <div className="p-5 flex items-center gap-4">
+                  <div className="w-11 h-11 rounded-lg bg-blue-50 text-blue-700 flex items-center justify-center shrink-0">
+                    <Earth className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xl font-semibold text-slate-900 font-mono-tabular">
+                      {workspace.markets.length}{' '}
+                      <span className="text-sm font-normal text-slate-600 font-sans">
+                        pays ciblés
                       </span>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {m.id.startsWith('fm_') && (
+                    </p>
+                    <p className="text-xs text-slate-500 truncate mt-0.5">
+                      {workspace.markets.slice(0, 3).map(getCountryName).join(', ')}
+                      {workspace.markets.length > 3 ? '…' : ''}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-5 flex items-center gap-4">
+                  <div className="w-11 h-11 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center shrink-0">
+                    <BarChart3 className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xl font-semibold text-slate-900 font-mono-tabular">
+                      {filteredChannels.length}{' '}
+                      <span className="text-sm font-normal text-slate-600 font-sans">
+                        canaux à étudier
+                      </span>
+                    </p>
+                    <p className="text-xs text-slate-500 truncate mt-0.5">
+                      Répertoire initial documenté
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-5 flex items-center gap-4">
+                  <div className="w-11 h-11 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                    <MessageCircle className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-xl font-semibold text-slate-900 font-mono-tabular">
+                      {configuredContactsCount}{' '}
+                      <span className="text-sm font-normal text-slate-600 font-sans">
+                        contacts configurés
+                      </span>
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => switchTab('contacts')}
+                      className="text-xs font-semibold text-blue-700 hover:underline mt-0.5"
+                    >
+                      {hasAnyContact ? 'Voir mes coordonnées' : 'Ajouter mes coordonnées'}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* Channel Explorer Section */}
+              <section className="space-y-5">
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                  <div>
+                    <h2 className="text-2xl font-bold text-slate-900 tracking-tight">
+                      Le bon canal pour le bon public
+                    </h2>
+                    <p className="text-sm text-slate-600 mt-1">
+                      Comparez avant de choisir où diffuser votre annonce.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={selectedChannels.length < 2}
+                    onClick={() => setCompareOpen(true)}
+                    className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 bg-white text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0 self-start sm:self-auto"
+                  >
+                    <BarChart3 className="w-4 h-4 text-blue-700" />
+                    <span>
+                      Comparer
+                      {selectedChannels.length > 1
+                        ? ` (${Math.min(3, selectedChannels.length)})`
+                        : ''}
+                    </span>
+                  </button>
+                </div>
+
+                {/* Filter Controls Bar */}
+                <div className="bg-white border border-slate-200 rounded-xl p-3 flex flex-col md:flex-row items-stretch gap-3">
+                  {/* Country Picker Dropdown */}
+                  <div className="relative" ref={countryMenuRef}>
+                    <button
+                      type="button"
+                      aria-expanded={countryPickerOpen}
+                      onClick={() => setCountryPickerOpen((o) => !o)}
+                      className="w-full md:w-auto inline-flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-lg border border-slate-200 bg-slate-50/70 text-sm font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Earth className="w-4 h-4 text-slate-500" />
+                        <span>
+                          {workspace.markets.length === 1
+                            ? getCountryName(workspace.markets[0])
+                            : `${workspace.markets.length} pays sélectionnés`}
+                        </span>
+                      </span>
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    </button>
+
+                    {countryPickerOpen && (
+                      <div className="absolute left-0 top-full mt-2 z-30 w-80 sm:w-96 bg-white border border-slate-200 rounded-xl p-4 shadow-xl space-y-3">
+                        <div className="flex items-center justify-between">
+                          <strong className="text-sm font-semibold text-slate-900">
+                            Choisir mes marchés
+                          </strong>
                           <button
                             type="button"
-                            onClick={() => setAnalyzingMatch(m)}
-                            className="w-9 h-9 rounded-lg border bg-white/5 border-white/10 text-slate-400 hover:text-white transition"
-                            title="Statistiques & analyse"
+                            aria-label="Fermer les pays"
+                            onClick={() => setCountryPickerOpen(false)}
+                            className="w-7 h-7 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-900 hover:bg-slate-100"
                           >
-                            <span className="flex items-center justify-center w-full h-full">
-                              <BarChart3 className="w-4 h-4 text-cyan-400" />
-                            </span>
+                            <X className="w-4 h-4" />
                           </button>
-                        )}
+                        </div>
+
+                        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                          {(['Tous', 'Afrique', 'Europe', 'Amériques'] as RegionFilter[]).map(
+                            (reg) => (
+                              <button
+                                key={reg}
+                                type="button"
+                                onClick={() => setRegionFilter(reg)}
+                                className={`flex-1 py-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap smooth-transition ${
+                                  regionFilter === reg
+                                    ? 'bg-white text-blue-700 shadow-xs'
+                                    : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                              >
+                                {reg}
+                              </button>
+                            )
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2 max-h-60 overflow-y-auto py-1">
+                          {COUNTRIES.filter(
+                            (c) => regionFilter === 'Tous' || c.region === regionFilter
+                          ).map((country) => (
+                            <label
+                              key={country.code}
+                              className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer hover:text-slate-900 py-1"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={workspace.markets.includes(country.code)}
+                                onChange={() => toggleMarket(country.code)}
+                                className="rounded border-slate-300 text-blue-700 focus:ring-blue-600"
+                              />
+                              <span className="truncate">
+                                {country.flag} {country.name}
+                              </span>
+                            </label>
+                          ))}
+                        </div>
+
                         <button
                           type="button"
-                          onClick={() => toggleSubscribe(m.id)}
-                          className={`w-9 h-9 rounded-lg border transition ${
-                            sub
-                              ? 'bg-cyan-500/20 border-cyan-400 text-cyan-300'
-                              : 'bg-white/5 border-white/10 text-slate-400 hover:text-white'
-                          }`}
-                          title={sub ? 'Retirer le rappel' : 'Me notifier au coup d’envoi'}
+                          onClick={() => setCountryPickerOpen(false)}
+                          className="w-full py-2 rounded-lg bg-blue-700 text-white text-xs font-semibold hover:bg-blue-800"
                         >
-                          <span className="flex items-center justify-center w-full h-full">
-                            <BellRing className="w-4 h-4" />
-                          </span>
+                          Appliquer la sélection
                         </button>
                       </div>
-                    </div>
-                    <MatchVideoSearch match={m} />
-                  </article>
-                );
-              })}
-
-            {/* 3. TERMINÉS (affichés dans l'onglet Terminés pour garder le direct léger) */}
-            {matchPhaseTab === 'finished' &&
-              filteredFinishedMatches.slice(0, 12).map((m) => (
-                <article
-                  key={m.id}
-                  className="bg-[#0e1422] border border-white/5 rounded-xl p-4 opacity-85"
-                >
-                  <div className="flex items-center justify-between text-xs mb-2 gap-2">
-                    <span className="font-mono text-slate-400 truncate">
-                      <span className="inline-flex items-center gap-2">
-                        <IdentityImage
-                          src={m.media?.competitionLogo}
-                          label={m.league}
-                          className="w-6 h-6"
-                        />
-                        {m.media?.countryFlag ? (
-                          <IdentityImage
-                            src={m.media.countryFlag}
-                            label={m.media.countryName || 'Pays'}
-                            className="w-5 h-4"
-                          />
-                        ) : m.media?.countryCode ? (
-                          <span>{flagEmoji(m.media.countryCode)}</span>
-                        ) : null}
-                        {m.sport} · {m.league}
-                      </span>
-                    </span>
-                    <span className="text-[11px] text-slate-400 font-mono shrink-0">Terminé</span>
+                    )}
                   </div>
-                  <div className="flex items-center justify-between gap-3 py-1">
-                    <span className="text-sm font-semibold text-white flex-1">
-                      <span className="inline-flex items-center gap-2">
-                        <IdentityImage src={m.media?.homeLogo} label={m.homeTeam} />
-                        {m.homeTeam}
-                      </span>
-                    </span>
-                    <span className="font-mono text-sm font-bold text-slate-300 bg-white/5 px-2 py-0.5 rounded">
-                      {m.homeScore || '—'} - {m.awayScore || '—'}
-                    </span>
-                    <span className="text-sm font-semibold text-white flex-1 text-right">
-                      <span className="inline-flex items-center justify-end gap-2">
-                        {m.awayTeam}
-                        <IdentityImage src={m.media?.awayLogo} label={m.awayTeam} />
-                      </span>
-                    </span>
+
+                  {/* Activity Select */}
+                  <label className="relative flex items-center md:w-64">
+                    <span className="sr-only">Votre activité</span>
+                    <select
+                      value={activity}
+                      onChange={(e) => setActivity(e.target.value)}
+                      className="w-full appearance-none px-3.5 py-2.5 pr-9 rounded-lg border border-slate-200 bg-white text-sm text-slate-800 focus:outline-none focus:border-blue-600"
+                    >
+                      {ACTIVITIES.map((act) => (
+                        <option key={act.value} value={act.value}>
+                          {act.label}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown className="w-4 h-4 text-slate-400 absolute right-3 pointer-events-none" />
+                  </label>
+
+                  {/* Search Input */}
+                  <div className="relative flex-1 flex items-center">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      aria-label="Filtrer les canaux"
+                      placeholder="Un site, un pays, un type de canal…"
+                      className="w-full pl-10 pr-9 py-2.5 rounded-lg border border-slate-200 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600"
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        aria-label="Effacer la recherche"
+                        onClick={() => setSearchQuery('')}
+                        className="absolute right-2.5 w-6 h-6 rounded flex items-center justify-center text-slate-400 hover:text-slate-700"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                </article>
-              ))}
-
-            {/* 4. REPORTÉS OU ANNULÉS (affichés dans l'onglet Reportés pour garder le direct léger) */}
-            {matchPhaseTab === 'postponed' &&
-              filteredPostponedMatches.map((m) => (
-                <article
-                  key={m.id}
-                  className="bg-[#0e1422] border border-amber-500/20 rounded-xl p-4"
-                >
-                  <div className="flex items-center justify-between text-xs mb-2 gap-2">
-                    <span className="font-mono text-slate-400 truncate">
-                      <span className="inline-flex items-center gap-2">
-                        <IdentityImage
-                          src={m.media?.competitionLogo}
-                          label={m.league}
-                          className="w-6 h-6"
-                        />
-                        {m.media?.countryFlag ? (
-                          <IdentityImage
-                            src={m.media.countryFlag}
-                            label={m.media.countryName || 'Pays'}
-                            className="w-5 h-4"
-                          />
-                        ) : m.media?.countryCode ? (
-                          <span>{flagEmoji(m.media.countryCode)}</span>
-                        ) : null}
-                        {m.sport} · {m.league}
-                      </span>
-                    </span>
-                    <span className="text-[11px] text-amber-300 font-bold uppercase shrink-0">
-                      {m.phase === 'cancelled'
-                        ? 'Annulé'
-                        : m.phase === 'suspended'
-                          ? 'Interrompu'
-                          : 'Reporté'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between gap-3 py-1 text-sm font-bold text-slate-300">
-                    <span>
-                      <span className="inline-flex items-center gap-2">
-                        <IdentityImage src={m.media?.homeLogo} label={m.homeTeam} />
-                        {m.homeTeam}
-                      </span>
-                    </span>
-                    <span className="text-xs text-amber-400 font-mono">
-                      {m.phase === 'cancelled'
-                        ? 'Annulé'
-                        : m.phase === 'suspended'
-                          ? 'Interrompu'
-                          : 'Reporté'}
-                    </span>
-                    <span className="text-right">
-                      <span className="inline-flex items-center justify-end gap-2">
-                        {m.awayTeam}
-                        <IdentityImage src={m.media?.awayLogo} label={m.awayTeam} />
-                      </span>
-                    </span>
-                  </div>
-                </article>
-              ))}
-          </div>
-
-          {((matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
-            filteredLiveMatches.length > liveVisible) ||
-          ((matchPhaseTab === 'all' || matchPhaseTab === 'upcoming') &&
-            filteredUpcomingMatches.length > upcomingVisible) ? (
-            <div className="flex items-center justify-center gap-3 flex-wrap">
-              {(matchPhaseTab === 'all' || matchPhaseTab === 'live') &&
-                filteredLiveMatches.length > liveVisible && (
-                  <button
-                    type="button"
-                    className="min-h-10 rounded-lg bg-[#111722] hover:bg-white/10 border border-red-500/35 px-5 text-xs font-bold text-red-200 transition"
-                    onClick={() => setLiveVisible((n) => n + LIVE_PAGE_SIZE)}
-                  >
-                    Suivant · Directs ({filteredLiveMatches.length - liveVisible} restants)
-                  </button>
-                )}
-
-              {(matchPhaseTab === 'all' || matchPhaseTab === 'upcoming') &&
-                filteredUpcomingMatches.length > upcomingVisible && (
-                  <button
-                    type="button"
-                    className="min-h-10 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/15 px-5 text-xs font-bold text-slate-200 transition"
-                    onClick={() => setUpcomingVisible((n) => n + UPCOMING_PAGE_SIZE)}
-                  >
-                    Suivant · À venir ≤ 5h ({filteredUpcomingMatches.length - upcomingVisible} restants)
-                  </button>
-                )}
-            </div>
-          ) : null}
-        </section>
-
-        {/* PORTAILS & FOURNISSEURS EXTERNES */}
-        <section id="portails" className="scroll-mt-20 space-y-4 pt-4 border-t border-white/10">
-          <h2 className="text-xl sm:text-2xl font-display font-bold text-white flex items-center gap-2">
-            <Radio className="w-5 h-5 text-cyan-400 shrink-0" />
-            <span>Portails & Fournisseurs Externes</span>
-          </h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {STREAM_PORTALS.map((p) => (
-              <a
-                key={p.id}
-                href={p.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="bg-[#0e1422] hover:bg-[#151c2e] border border-white/10 hover:border-cyan-400/40 rounded-xl px-4 py-3.5 flex items-center justify-between gap-3 transition"
-              >
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-white">{p.name}</p>
-                  <p className="text-xs text-slate-400 truncate mt-0.5">{p.description}</p>
                 </div>
-                <ExternalLink className="w-4 h-4 text-cyan-400 shrink-0" />
-              </a>
-            ))}
-          </div>
-        </section>
-      </main>
 
-      {/* LECTEUR & MODALES */}
-      <LiveStreamModal
-        channel={playingChannel}
-        playlist={playingPlaylist}
-        match={playingMatch}
-        sportsChannels={footPoolChannels}
-        allChannels={combinedChannels}
-        channelHealth={channelHealth}
-        countryName={
-          playingChannel?.country
-            ? countryNameMap.get(playingChannel.country.toLowerCase())
-            : undefined
-        }
-        vpnSettings={vpnSettings}
-        onOpenVpnSettings={handleOpenVpn}
-        onDisableVpn={handleDisableVpn}
-        onSelectChannel={handleSelectPlayingChannel}
-        onClose={handleClosePlayer}
-      />
+                {/* Interactive Country Filter Buttons */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {workspace.markets.map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => toggleMarket(code)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-50/80 border border-blue-200/80 text-xs font-medium text-blue-800 hover:bg-blue-100/70 whitespace-nowrap"
+                    >
+                      <span>
+                        {getCountryFlag(code)} {getCountryName(code)}
+                      </span>
+                      {workspace.markets.length > 1 && <X className="w-3.5 h-3.5 text-blue-600" />}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => setCountryPickerOpen((o) => !o)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 whitespace-nowrap"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Ajouter un pays</span>
+                  </button>
+                </div>
 
-      <VpnSettingsModal
-        open={vpnOpen}
-        settings={vpnSettings}
-        onChangeSettings={(next, toastInfo) => {
-          setVpnSettings(next);
-          saveVpnSettings(next);
-          if (toastInfo) {
-            pushToast(toastInfo.title, toastInfo.message, toastInfo.tone);
-          }
-        }}
-        onClose={() => setVpnOpen(false)}
-      />
+                {/* Subfilters Row */}
+                <div className="pb-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <label className="inline-flex items-center gap-2.5 cursor-pointer text-sm text-slate-700 select-none">
+                    <input
+                      type="checkbox"
+                      checked={preferDirect}
+                      onChange={(e) => setPreferDirect(e.target.checked)}
+                      className="sr-only peer"
+                    />
+                    <span className="w-8 h-5 rounded-full bg-slate-300 peer-checked:bg-blue-700 relative smooth-transition after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:w-4 after:h-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-3 peer-focus-visible:ring-2 peer-focus-visible:ring-blue-600 peer-focus-visible:ring-offset-2" />
+                    <span>Privilégier le contact direct</span>
+                  </label>
 
-      <MatchAnalysisModal
-        match={analyzingMatch}
-        cachedAnalysis={analyzingMatch ? matchAnalyses[analyzingMatch.id] : undefined}
-        onSaveAnalysis={(analysis) =>
-          setMatchAnalyses((prev) => ({ ...prev, [analysis.matchId]: analysis }))
-        }
-        onWatchMatch={(m) => {
-          setPlayingChannel(null);
-          setPlayingPlaylist([]);
-          setPlayingMatch(m);
-        }}
-        onClose={() => setAnalyzingMatch(null)}
-      />
+                  <div className="flex items-center gap-3">
+                    <select
+                      value={kindFilter}
+                      aria-label="Type de canal"
+                      onChange={(e) => setKindFilter(e.target.value)}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:border-blue-600"
+                    >
+                      <option value="Tous">Tous les canaux</option>
+                      {channelKinds.map((kind) => (
+                        <option key={kind} value={kind}>
+                          {kind}
+                        </option>
+                      ))}
+                    </select>
 
-      <NotificationsModal
-        open={notifOpen}
-        onClose={() => setNotifOpen(false)}
-        upcomingMatches={upcomingMatches}
-        subscribedIds={subscribedIds}
-        onToggleSubscribe={toggleSubscribe}
-        history={notifHistory}
-        nowMs={nowMs}
-        timeZone={selectedTimezone}
-      />
+                    <select
+                      value={sortBy}
+                      aria-label="Tri"
+                      onChange={(e) => setSortBy(e.target.value as 'score' | 'name')}
+                      className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 focus:outline-none focus:border-blue-600"
+                    >
+                      <option value="score">Par adéquation</option>
+                      <option value="name">Par nom</option>
+                    </select>
+                  </div>
+                </div>
 
-      {/* Pile de notifications Toast (sans backdrop-blur) */}
-      <div
-        aria-live="polite"
-        className="fixed bottom-4 right-4 z-[70] flex flex-col gap-2 w-[320px] max-w-[92vw]"
-      >
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            className={`px-4 py-3 rounded-lg border shadow-xl bg-[#0e1422] text-xs ${
-              t.tone === 'success'
-                ? 'border-emerald-500/40 text-emerald-100'
-                : t.tone === 'warning'
-                  ? 'border-amber-500/40 text-amber-100'
-                  : 'border-cyan-500/40 text-slate-100'
-            }`}
+                {/* Results Header */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <strong className="font-semibold text-slate-800 font-mono-tabular">
+                    {filteredChannels.length} canaux à étudier
+                  </strong>
+                  <span className="text-xs text-slate-500">
+                    Sources initiales : 3 décembre 2026 · Trafic non renseigné
+                  </span>
+                </div>
+
+                {/* Channel Cards Grid */}
+                {filteredChannels.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+                    {filteredChannels.map((channel) => (
+                      <ChannelCard
+                        key={channel.id}
+                        channel={channel}
+                        selected={selectedIds.includes(channel.id)}
+                        scoreTotal={
+                          scoreChannel(channel, activity, workspace.markets, preferDirect).total
+                        }
+                        accessCheck={accessChecks[channel.id]}
+                        onToggleSelect={toggleSelectChannel}
+                        onInspect={setInspectingChannel}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
+                    <Search className="w-8 h-8 text-slate-400 mx-auto" />
+                    <h3 className="text-base font-semibold text-slate-900">
+                      Aucun canal dans cette sélection
+                    </h3>
+                    <p className="text-sm text-slate-600">
+                      Essayez d’autres filtres ou lancez une recherche web.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setKindFilter('Tous');
+                        setPreferDirect(false);
+                      }}
+                      className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50"
+                    >
+                      Réinitialiser les filtres
+                    </button>
+                  </div>
+                )}
+
+                {/* Web Discovery Extension */}
+                <section className="bg-blue-50/50 border border-blue-200/70 rounded-2xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-10 h-10 rounded-lg bg-white border border-blue-200 text-blue-700 flex items-center justify-center shrink-0">
+                      <Search className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h3 className="text-base font-semibold text-slate-900">
+                        Élargir la recherche
+                      </h3>
+                      <p className="text-sm text-slate-600 mt-0.5">
+                        Découvrez d’autres destinations, puis vérifiez leurs conditions.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    <a
+                      href={`https://www.google.com/search?q=${encodeURIComponent(
+                        `${activity} annonce services annuaire ${workspace.markets.map(getCountryName).join(' ')}`
+                      )}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-200 bg-white text-sm font-medium text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                    >
+                      <span>Recherche manuelle</span>
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                    <button
+                      type="button"
+                      disabled={discoverLoading}
+                      onClick={handleDiscover}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-blue-700 text-white text-sm font-semibold hover:bg-blue-800 disabled:opacity-60 whitespace-nowrap"
+                    >
+                      {discoverLoading ? (
+                        <LoaderCircle className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Search className="w-4 h-4" />
+                      )}
+                      <span>Recherche connectée</span>
+                    </button>
+                  </div>
+                </section>
+
+                {discoverNote && (
+                  <div
+                    role="status"
+                    className="flex items-start gap-2.5 p-4 rounded-xl bg-white border border-slate-200 text-xs text-slate-700"
+                  >
+                    <Info className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
+                    <span>{discoverNote}</span>
+                  </div>
+                )}
+
+                {discoverResults.length > 0 && (
+                  <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                    {discoverResults.map((res) => (
+                      <article key={res.url} className="p-4 space-y-1">
+                        <a
+                          href={res.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-sm font-semibold text-blue-700 hover:underline"
+                        >
+                          <span>{res.title}</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <p className="text-xs text-slate-600">{res.description}</p>
+                        <p className="text-[11px] text-slate-400">
+                          Source découverte, autorisations de publication non vérifiées.
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+
+                <p className="flex items-start gap-2 text-xs text-slate-500 pt-2">
+                  <Info className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                  <span>
+                    La grille compare l’activité, le pays et les possibilités de contact. Elle ne mesure ni le trafic ni les ventes futures. Les conditions restent à vérifier.
+                  </span>
+                </p>
+              </section>
+            </>
+          )}
+
+          {activeTab === 'campaigns' && (
+            <CampaignsView
+              campaigns={workspace.campaigns}
+              onCreateNew={openNewCampaign}
+              onOpenDraft={(draft) => {
+                setDraftTitle(draft.title);
+                setDraftBody(draft.body);
+                setWorkspace((prev) => ({
+                  ...prev,
+                  markets: draft.countries.length ? draft.countries : prev.markets,
+                }));
+                setSelectedIds(draft.platforms);
+                setComposerOpen(true);
+              }}
+              onDeleteDraft={(id) => {
+                setWorkspace((prev) => ({
+                  ...prev,
+                  campaigns: prev.campaigns.filter((c) => c.id !== id),
+                }));
+                setToast('Brouillon supprimé.');
+              }}
+            />
+          )}
+
+          {activeTab === 'contacts' && (
+            <ContactsView
+              contact={workspace.contact}
+              markets={workspace.markets}
+              saveStatus={saveStatus}
+              onChangeContact={(nextContact) =>
+                setWorkspace((prev) => ({ ...prev, contact: nextContact }))
+              }
+              onExportContactHtml={handleExportContactHtml}
+            />
+          )}
+
+          {activeTab === 'connections' && <ConnectionsView />}
+        </main>
+
+        {/* Quiet Footer */}
+        <footer className="border-t border-slate-200 bg-white px-5 sm:px-8 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+          <span>GLORY Pub · Votre activité, sans frontières.</span>
+          <button
+            type="button"
+            onClick={() => switchTab('connections')}
+            className="text-blue-700 font-medium hover:underline"
           >
-            <p className="font-bold">{t.title}</p>
-            <p className="text-slate-300 mt-0.5">{t.message}</p>
-          </div>
-        ))}
+            État des connexions
+          </button>
+        </footer>
       </div>
-      <OfflineIndicator />
+
+      {/* Bottom Floating Selection Bar (when selecting channels on Discover) */}
+      {selectedIds.length > 0 && activeTab === 'discover' && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 w-[calc(100%-2rem)] max-w-2xl bg-slate-900 text-white rounded-xl px-4 py-3 shadow-xl flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="w-7 h-7 rounded-md bg-blue-600 flex items-center justify-center">
+              <Check className="w-4 h-4" />
+            </span>
+            <strong className="text-sm font-semibold font-mono-tabular">
+              {selectedIds.length} {selectedIds.length > 1 ? 'canaux sélectionnés' : 'canal sélectionné'}
+            </strong>
+            <button
+              type="button"
+              onClick={() => setSelectedIds([])}
+              className="text-xs text-slate-300 hover:text-white underline"
+            >
+              Effacer
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={selectedChannels.length < 2}
+              onClick={() => setCompareOpen(true)}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 text-xs font-medium text-white hover:bg-slate-700 disabled:opacity-40 whitespace-nowrap"
+            >
+              Comparer
+            </button>
+            <button
+              type="button"
+              onClick={() => (draftTitle && draftBody ? setKitOpen(true) : setComposerOpen(true))}
+              className="px-3.5 py-1.5 rounded-lg bg-blue-600 text-xs font-semibold text-white hover:bg-blue-500 whitespace-nowrap"
+            >
+              Préparer la diffusion
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Notification Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-20 right-5 z-50 max-w-sm bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg flex items-center gap-3 text-sm"
+        >
+          <Info className="w-4 h-4 text-blue-400 shrink-0" />
+          <span className="flex-1">{toast}</span>
+          <button
+            type="button"
+            aria-label="Fermer la notification"
+            onClick={() => setToast('')}
+            className="text-slate-400 hover:text-white"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Modals */}
+      {inspectingChannel && (
+        <ChannelDetailModal
+          channel={inspectingChannel}
+          selected={selectedIds.includes(inspectingChannel.id)}
+          score={scoreChannel(
+            inspectingChannel,
+            activity,
+            workspace.markets,
+            preferDirect
+          )}
+          accessCheck={accessChecks[inspectingChannel.id]}
+          checkingId={checkingId}
+          onCheckAccess={handleCheckAccess}
+          onToggleSelect={toggleSelectChannel}
+          onClose={() => setInspectingChannel(null)}
+        />
+      )}
+
+      {compareOpen && (
+        <CompareModal
+          channels={selectedChannels}
+          getScoreTotal={(ch) =>
+            scoreChannel(ch, activity, workspace.markets, preferDirect).total
+          }
+          onExportComparison={handleExportComparison}
+          onPrepareAd={() => {
+            setCompareOpen(false);
+            setComposerOpen(true);
+          }}
+          onClose={() => setCompareOpen(false)}
+        />
+      )}
+
+      {composerOpen && (
+        <CampaignComposerModal
+          title={draftTitle}
+          body={draftBody}
+          markets={workspace.markets}
+          selectedChannels={selectedChannels}
+          contact={workspace.contact}
+          onChangeTitle={setDraftTitle}
+          onChangeBody={setDraftBody}
+          onCopy={handleCopyDraft}
+          onSaveDraft={handleSaveDraft}
+          onOpenKit={() => {
+            setComposerOpen(false);
+            setKitOpen(true);
+          }}
+          onGoToContacts={() => {
+            setComposerOpen(false);
+            switchTab('contacts');
+          }}
+          onClose={() => setComposerOpen(false)}
+        />
+      )}
+
+      {kitOpen && (
+        <DiffusionKitModal
+          title={draftTitle}
+          body={draftBody}
+          selectedChannels={selectedChannels}
+          onEdit={() => {
+            setKitOpen(false);
+            setComposerOpen(true);
+          }}
+          onExportKit={handleExportKit}
+          onClose={() => setKitOpen(false)}
+        />
+      )}
     </div>
   );
 }
