@@ -1,50 +1,55 @@
 import http from 'node:http';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
-import {
-  checkChannelAccessibility,
-  discoverWithBraveSearch,
-  readWorkspaceFromStore,
-  writeWorkspaceToStore,
-} from './api/_lib/pubHandlers.ts';
+import huhuChannelsHandler from './api/huhu-channels.ts';
+import huhuResolveHandler from './api/huhu-resolve.ts';
+import hlsProxyHandler from './api/hls-proxy.ts';
+import matchesHandler from './api/matches.ts';
+import radarSportHandler from './api/radar-sport.ts';
+import streamHealthHandler from './api/stream-health.ts';
+import matchAnalysisHandler from './api/match-analysis.ts';
+import matchBroadcastersHandler from './api/match-broadcasters.ts';
+import footChannelsHandler from './api/foot-channels.ts';
+import vpnRelayHandler from './api/vpn-relay.ts';
+import matchVideosHandler from './api/match-videos.ts';
 
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '512kb' }));
+  app.use(express.json());
 
-  app.get('/api/workspace', async (_req, res) => {
-    const data = await readWorkspaceFromStore();
-    res.json(data);
+  app.get('/api/huhu-channels', (req, res) => {
+    void huhuChannelsHandler(req, res);
   });
-
-  app.put('/api/workspace', async (req, res) => {
-    try {
-      const payload = req.body as { state?: unknown };
-      const saved = await writeWorkspaceToStore(payload?.state);
-      res.json(saved);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Données invalides.';
-      res.status(400).json({ error: msg });
-    }
+  app.get('/api/huhu-resolve', (req, res) => {
+    void huhuResolveHandler(req, res);
   });
-
-  app.post('/api/check', async (req, res) => {
-    try {
-      const result = await checkChannelAccessibility(req.body?.id);
-      res.status(result.status).json(result.body);
-    } catch {
-      res.status(500).json({ error: 'Vérification indisponible.' });
-    }
+  app.all('/api/hls-proxy', (req, res) => {
+    void hlsProxyHandler(req, res);
   });
-
-  app.post('/api/discover', async (req, res) => {
-    try {
-      const result = await discoverWithBraveSearch(req.body?.query, req.body?.country);
-      res.status(result.status).json(result.body);
-    } catch {
-      res.status(500).json({ error: 'Recherche indisponible.' });
-    }
+  app.get('/api/matches', (req, res) => {
+    void matchesHandler(req, res);
+  });
+  app.get('/api/radar-sport', (req, res) => {
+    void radarSportHandler(req, res);
+  });
+  app.all('/api/stream-health', (req, res) => {
+    void streamHealthHandler(req, res);
+  });
+  app.all('/api/match-analysis', (req, res) => {
+    void matchAnalysisHandler(req, res);
+  });
+  app.get('/api/match-broadcasters', (req, res) => {
+    void matchBroadcastersHandler(req, res);
+  });
+  app.get('/api/foot-channels', (req, res) => {
+    void footChannelsHandler(req, res);
+  });
+  app.all('/api/vpn-relay', (req, res) => {
+    void vpnRelayHandler(req, res);
+  });
+  app.get('/api/match-videos', (req, res) => {
+    void matchVideosHandler(req, res);
   });
 
   if (process.env.NODE_ENV !== 'production') {

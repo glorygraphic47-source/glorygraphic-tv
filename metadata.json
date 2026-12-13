@@ -1,6 +1,6 @@
 {
-  "name": "GLORY Pub",
-  "description": "Comparez vos canaux, préparez vos annonces et facilitez le contact avec vos futurs clients, au Bénin et à l’international.",
+  "name": "GloryGraphic TV",
+  "description": "Portail TV en direct (Famelack, Huhu.to, FCTV33, Crifty TV) : chaînes mondiales par pays et langue, chaînes sportives et agent collecteur de matchs en direct.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
