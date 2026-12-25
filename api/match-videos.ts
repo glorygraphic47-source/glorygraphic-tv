@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { collectFootball } from './_lib/football.js';
-import { findMatchVideos, VideoLookupError } from './_lib/youtubeFootball.js';
+import { collectFootball } from './_lib/football.ts';
+import { findMatchVideos, VideoLookupError } from './_lib/youtubeFootball.ts';
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Content-Type', 'application/json; charset=utf-8');

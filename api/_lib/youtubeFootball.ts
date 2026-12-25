@@ -1,5 +1,5 @@
-import type { CollectedMatch } from '../../src/types/tv';
-import type { MatchVideo, MatchVideoResult } from '../../src/types/matchVideo';
+import type { CollectedMatch } from '../../src/types/tv.ts';
+import type { MatchVideo, MatchVideoResult } from '../../src/types/matchVideo.ts';
 
 interface YouTubeVideo {
   id?: string;
@@ -23,8 +23,13 @@ const flights = new Map<string, Promise<MatchVideoResult>>();
 let quotaPauseUntil = 0;
 
 export class VideoLookupError extends Error {
-  constructor(public readonly status: number, public readonly code: string, message: string) {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
     super(message);
+    this.status = status;
+    this.code = code;
     this.name = 'VideoLookupError';
   }
 }

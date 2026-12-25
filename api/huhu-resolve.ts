@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { isValidPublicProxyUrl, openProxiedHttpStream } from './_lib/vpnStore.js';
+import { isValidPublicProxyUrl, openProxiedHttpStream } from './_lib/vpnStore.ts';
 
 const PORTAL_HOSTS = ['huhu.to', 'kool.to', 'oha.to', 'www2.vavoo.to'] as const;
 

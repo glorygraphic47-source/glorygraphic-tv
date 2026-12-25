@@ -7,7 +7,7 @@ import {
   isValidPublicProxyUrl,
   maintainRelayConnection,
   verifySingleRelay,
-} from './_lib/vpnStore.js';
+} from './_lib/vpnStore.ts';
 
 async function readJsonBody(req: IncomingMessage & { body?: unknown }): Promise<Record<string, unknown>> {
   if (req.body && typeof req.body === 'object') {

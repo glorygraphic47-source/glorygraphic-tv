@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { collectFootball } from './_lib/football.js';
+import { collectFootball } from './_lib/football.ts';
 
 export default async function handler(
   _req: IncomingMessage,
