@@ -327,10 +327,11 @@ export async function fetchFamelackChannels(
         ? parseIptvOrgCountryM3u(iptvRes.value, normalizedCountry)
         : [];
 
-    const merged = new Map<string, FamelackChannel>();
+    const result: FamelackChannel[] = [];
+    const byKey = new Map<string, number>();
+
     for (const ch of famList) {
       if (!ch?.name || NSFW_EXCLUDE_REGEX.test(ch.name)) continue;
-      const key = normalizeChannelMergeKey(ch.name) || ch.nanoid;
       const copy: FamelackChannel = {
         ...ch,
         sources: {
@@ -338,21 +339,28 @@ export async function fetchFamelackChannels(
           ...(ch.sources?.youtube ? { youtube: [...ch.sources.youtube] } : {}),
         },
       };
-      merged.set(key, copy);
+      const idx = result.length;
+      result.push(copy);
+      const key = normalizeChannelMergeKey(ch.name) || ch.nanoid;
+      if (!byKey.has(key)) {
+        byKey.set(key, idx);
+      }
     }
 
     for (const ch of iptvList) {
       const key = normalizeChannelMergeKey(ch.name) || ch.nanoid;
-      const existing = merged.get(key);
-      if (!existing) {
-        merged.set(key, ch);
+      const existingIdx = byKey.get(key);
+      if (existingIdx === undefined) {
+        byKey.set(key, result.length);
+        result.push(ch);
         continue;
       }
+      const existing = result[existingIdx];
       const streamSet = new Set<string>(existing.sources.streams ?? []);
       for (const s of ch.sources.streams ?? []) {
         if (streamSet.size < 4) streamSet.add(s);
       }
-      merged.set(key, {
+      result[existingIdx] = {
         ...existing,
         logo: existing.logo || ch.logo,
         sources: {
@@ -363,10 +371,10 @@ export async function fetchFamelackChannels(
           existing.mirrorCount ?? 1,
           streamSet.size + (existing.sources.youtube?.length ?? 0)
         ),
-      });
+      };
     }
 
-    return Array.from(merged.values());
+    return result;
   }
 
   const list = await getJson<FamelackChannel[]>(`categories/${category}.json`, forceRefresh);

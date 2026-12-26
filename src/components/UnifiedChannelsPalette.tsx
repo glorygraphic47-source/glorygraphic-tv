@@ -434,29 +434,34 @@ export function UnifiedChannelsPalette({
     countryNameMap.get(activeCountryCode) || getCountryFrenchName(activeCountryCode);
 
   const mergedWorldChannels = useMemo(() => {
-    const seen = new Map<string, FamelackChannel>();
-    const addChannel = (ch: FamelackChannel) => {
-      const key =
-        normalizeSearchText(ch.name)
-          .replace(/\b(fhd|uhd|hd|sd|4k|1080p|720p|480p|live|stream)\b/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim() || ch.nanoid;
-      if (!seen.has(key)) {
-        seen.set(key, ch);
-      }
-    };
+    const out: FamelackChannel[] = [...worldChannels];
+    const seenKeys = new Set<string>();
+    const seenIds = new Set<string>();
 
-    worldChannels.forEach(addChannel);
+    const toKey = (name: string, id: string) =>
+      normalizeSearchText(name)
+        .replace(/\b(fhd|uhd|hd|sd|4k|1080p|720p|480p|live|stream)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() || id;
+
+    worldChannels.forEach((ch) => {
+      seenIds.add(ch.nanoid);
+      seenKeys.add(toKey(ch.name, ch.nanoid));
+    });
 
     specialPool.forEach((ch) => {
       const cc = (ch.country || '').trim().toLowerCase();
       const norm = cc === 'gb' ? 'uk' : cc;
-      if (norm === activeCountryCode) {
-        addChannel(ch);
+      if (norm !== activeCountryCode || seenIds.has(ch.nanoid)) return;
+      const key = toKey(ch.name, ch.nanoid);
+      if (!seenKeys.has(key)) {
+        seenIds.add(ch.nanoid);
+        seenKeys.add(key);
+        out.push(ch);
       }
     });
 
-    return Array.from(seen.values());
+    return out;
   }, [worldChannels, specialPool, activeCountryCode]);
 
   const orderedWorldChannels = useMemo(
