@@ -1,17 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  Globe,
   RefreshCw,
   Shield,
   ShieldCheck,
-  Trophy,
 } from 'lucide-react';
 import {
   fetchFamelackChannels,
   fetchFamelackCountries,
   flagEmoji,
-  getCountryFrenchName,
   type FamelackChannel,
   type FamelackCountry,
 } from '@/src/services/famelackApi';
@@ -22,10 +18,14 @@ import {
   saveVpnSettings,
   type VpnSettings,
 } from '@/src/services/vpnApi';
+import { initTvRemoteNavigation } from '@/src/services/tvRemoteNav';
 import { IdentityImage } from '@/src/components/IdentityImage';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
 import { OfflineIndicator } from '@/src/components/OfflineIndicator';
-import { UnifiedChannelsPalette } from '@/src/components/UnifiedChannelsPalette';
+import {
+  UnifiedChannelsPalette,
+  type ChannelColumnId,
+} from '@/src/components/UnifiedChannelsPalette';
 import { VpnSettingsModal } from '@/src/components/VpnSettingsModal';
 import type { ChannelHealth, ToastMessage } from '@/src/types/tv';
 
@@ -40,6 +40,8 @@ export default function App() {
   const [worldChannels, setWorldChannels] = useState<FamelackChannel[]>([]);
   const [worldStatus, setWorldStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [footPoolChannels, setFootPoolChannels] = useState<FamelackChannel[]>([]);
+  const [specialPoolChannels, setSpecialPoolChannels] = useState<FamelackChannel[]>([]);
+  const [activeColumn, setActiveColumn] = useState<ChannelColumnId | null>(null);
   const [refreshNonce, setRefreshNonce] = useState(0);
   const [countryRefreshTick, setCountryRefreshTick] = useState(0);
 
@@ -71,6 +73,9 @@ export default function App() {
       return next;
     });
   }, []);
+
+  // Navigation télécommande Smart TV (flèches Haut/Bas/Gauche/Droite + OK)
+  useEffect(() => initTvRemoteNavigation(), []);
 
   // Liste légère des pays
   useEffect(() => {
@@ -106,23 +111,14 @@ export default function App() {
     return map;
   }, [countries]);
 
-  // Pool global dédupliqué (Foot/Sport + TV Monde du pays sélectionné)
+  // Pool global dédupliqué (Foot/Sport + IPTV Monde/Spéciales + TV Monde du pays sélectionné)
   const combinedChannels = useMemo(() => {
     const map = new Map<string, FamelackChannel>();
-    [...footPoolChannels, ...worldChannels].forEach((ch) => {
+    [...footPoolChannels, ...specialPoolChannels, ...worldChannels].forEach((ch) => {
       if (!map.has(ch.nanoid)) map.set(ch.nanoid, ch);
     });
     return Array.from(map.values());
-  }, [footPoolChannels, worldChannels]);
-
-  const fluidChannelCount = useMemo(
-    () => Object.values(channelHealth).filter((h) => h.status === 'fluide').length,
-    [channelHealth]
-  );
-
-  const activeCountryCode = selectedCountry === 'all' ? 'fr' : selectedCountry;
-  const activeCountryName =
-    countryNameMap.get(activeCountryCode) || getCountryFrenchName(activeCountryCode);
+  }, [footPoolChannels, specialPoolChannels, worldChannels]);
 
   const isVpnTunnelActive =
     vpnSettings.enabled &&
@@ -294,11 +290,11 @@ export default function App() {
   return (
     <div
       id="top"
-      className="min-h-screen bg-[#070a10] text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black"
+      className="min-h-screen bg-[#070a10] text-slate-100 flex flex-col font-sans selection:bg-cyan-500 selection:text-black overflow-x-hidden"
     >
       {/* ===== EN-TÊTE DU SITE (sans backdrop-blur pour éviter les gels sur Smart TV) ===== */}
       <header className="sticky top-0 z-40 bg-[#070a10] border-b border-white/10 px-3 sm:px-6 py-2.5">
-        <div className="max-w-7xl mx-auto flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 lg:gap-6">
+        <div className="max-w-[1520px] mx-auto flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 lg:gap-6">
           <div className="flex items-center justify-between gap-4 min-w-0">
             <a
               href="#top"
@@ -317,9 +313,24 @@ export default function App() {
             <nav className="hidden md:flex items-center gap-2 text-xs sm:text-sm font-semibold text-slate-300">
               <a
                 href="#chaines"
+                onClick={() => setActiveColumn('countries')}
                 className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-cyan-300 transition whitespace-nowrap shrink-0"
               >
-                Chaînes TV & Sport
+                TV par Pays
+              </a>
+              <a
+                href="#chaines"
+                onClick={() => setActiveColumn('sports')}
+                className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-emerald-300 transition whitespace-nowrap shrink-0"
+              >
+                Sport & Foot
+              </a>
+              <a
+                href="#chaines"
+                onClick={() => setActiveColumn('special')}
+                className="px-3 py-1.5 rounded-lg hover:bg-white/10 hover:text-violet-300 transition whitespace-nowrap shrink-0"
+              >
+                IPTV Spéciales Monde
               </a>
             </nav>
           </div>
@@ -365,88 +376,58 @@ export default function App() {
           <nav className="flex md:hidden items-center gap-1.5 text-xs font-semibold text-slate-200 overflow-x-auto scroll-fluid no-scrollbar pt-0.5">
             <a
               href="#chaines"
+              onClick={() => setActiveColumn('countries')}
               className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-cyan-300 whitespace-nowrap shrink-0"
             >
-              Chaînes TV & Sport
+              TV par Pays
+            </a>
+            <a
+              href="#chaines"
+              onClick={() => setActiveColumn('sports')}
+              className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-emerald-300 whitespace-nowrap shrink-0"
+            >
+              Sport & Foot
+            </a>
+            <a
+              href="#chaines"
+              onClick={() => setActiveColumn('special')}
+              className="px-3 py-1.5 rounded-lg bg-[#111722] border border-white/10 hover:text-violet-300 whitespace-nowrap shrink-0"
+            >
+              IPTV Spéciales
             </a>
           </nav>
         </div>
       </header>
 
-      <main className="max-w-7xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-8 flex-1">
-        {/* ACCÈS RAPIDE (3 CARTES ESSENTIELLES FOCALISÉES SUR LES CHAÎNES & LA FLUIDITÉ) */}
-        <section aria-label="Accès rapide" className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-3.5">
-          <a
-            href="#chaines"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-cyan-400/35 hover:border-cyan-400/70 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
-          >
-            <span className="text-xs font-bold text-cyan-300 flex items-center gap-2">
-              <Globe className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-              <span>Colonne 1 · TV par Pays</span>
-            </span>
-            <p className="text-sm sm:text-base font-extrabold text-white">
-              {flagEmoji(activeCountryCode)} {activeCountryName} ·{' '}
-              <span className="font-mono-tabular text-cyan-300">
-                {worldChannels.length.toLocaleString('fr-FR')}
-              </span>{' '}
-              chaînes
-            </p>
-            <p className="text-xs text-slate-400 truncate">
-              Entrez un pays pour afficher toutes ses chaînes
-            </p>
-          </a>
-
-          <a
-            href="#chaines"
-            className="bg-[#0e1422] hover:bg-[#141c2f] border border-white/12 hover:border-cyan-400/50 rounded-xl p-4 transition flex flex-col justify-between gap-1.5"
-          >
-            <span className="text-xs font-bold text-emerald-300 flex items-center gap-2">
-              <Trophy className="w-4 h-4 shrink-0" strokeWidth={2.2} />
-              <span>Colonne 2 · Sport & Foot</span>
-            </span>
-            <p className="text-sm sm:text-base font-extrabold text-white">
-              <span className="font-mono-tabular">
-                {footPoolChannels.length > 0
-                  ? footPoolChannels.length.toLocaleString('fr-FR')
-                  : '2 000+'}
-              </span>{' '}
-              chaînes sport
-              {fluidChannelCount > 0 ? (
-                <span className="text-emerald-300 font-semibold text-xs ml-2 font-mono-tabular">
-                  <Activity className="w-3.5 h-3.5 inline align-text-bottom mr-0.5" />
-                  {fluidChannelCount} fluides
-                </span>
-              ) : null}
-            </p>
-            <p className="text-xs text-slate-400 truncate">
-              Lecture continue, miroirs auto & chaînes similaires
-            </p>
-          </a>
-
+      <main className="max-w-[1520px] w-full mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-6 flex-1">
+        {/* ACCÈS RAPIDE VPN */}
+        <section aria-label="Statut VPN">
           <button
             type="button"
             onClick={() => setVpnOpen(true)}
-            className={`w-full text-left rounded-xl p-4 border transition flex flex-col justify-between gap-1.5 ${
+            className={`w-full text-left rounded-xl p-3.5 sm:px-5 border transition flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 ${
               vpnSettings.enabled
                 ? 'bg-emerald-950/35 hover:bg-emerald-950/50 border-emerald-400/50'
                 : 'bg-[#0e1422] hover:bg-[#141c2f] border-white/12 hover:border-cyan-400/50'
             }`}
           >
-            <span className="text-xs font-bold text-emerald-300 flex items-center gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
               {vpnSettings.enabled ? (
-                <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                <ShieldCheck className="w-4 h-4 text-emerald-300 shrink-0" strokeWidth={2.2} />
               ) : (
-                <Shield className="w-4 h-4 shrink-0" strokeWidth={2.2} />
+                <Shield className="w-4 h-4 text-emerald-300 shrink-0" strokeWidth={2.2} />
               )}
-              <span>VPN & Relais par Pays</span>
-            </span>
-            <p className="text-sm sm:text-base font-extrabold text-white truncate">
-              {isVpnTunnelActive && vpnSettings.activeRelay
-                ? `${flagEmoji(vpnSettings.activeRelay.countryCode)} ${vpnSettings.activeRelay.countryName}`
-                : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
-                  ? 'VPN Appareil actif'
-                  : 'Relais direct actif'}
-            </p>
+              <span className="text-xs font-bold text-emerald-300 shrink-0">
+                VPN & Relais par Pays
+              </span>
+              <span className="text-sm font-extrabold text-white truncate">
+                {isVpnTunnelActive && vpnSettings.activeRelay
+                  ? `· ${flagEmoji(vpnSettings.activeRelay.countryCode)} ${vpnSettings.activeRelay.countryName}`
+                  : vpnSettings.enabled && vpnSettings.mode === 'device_vpn'
+                    ? '· VPN Appareil actif'
+                    : '· Relais direct actif'}
+              </span>
+            </div>
             <p className="text-xs text-slate-400 truncate">
               {vpnSettings.enabled
                 ? 'Agent concentré sur le VPN · page stabilisée'
@@ -455,7 +436,7 @@ export default function App() {
           </button>
         </section>
 
-        {/* ===== DEUX COLONNES ACCESSIBLES : TV MONDE PAR PAYS + CHAÎNES SPORTIVES ===== */}
+        {/* ===== TROIS COLONNES ACCESSIBLES : TV PAR PAYS + SPORT + IPTV MONDE & SPÉCIALES ===== */}
         <UnifiedChannelsPalette
           countries={countries}
           countryNameMap={countryNameMap}
@@ -470,6 +451,9 @@ export default function App() {
             setPlayingChannel(ch);
           }}
           onFootChannelsLoaded={setFootPoolChannels}
+          onSpecialChannelsLoaded={setSpecialPoolChannels}
+          activeColumn={activeColumn}
+          onChangeActiveColumn={setActiveColumn}
           isWatchingVideo={Boolean(playingChannel)}
           vpnActive={vpnSettings.enabled}
           refreshNonce={refreshNonce}

@@ -21,7 +21,15 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (
+        e.key === 'Escape' ||
+        e.key === 'GoBack' ||
+        e.key === 'XF86Back' ||
+        e.key === 'BrowserBack'
+      ) {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -56,7 +64,7 @@ export function Modal({
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-4 sm:p-6 overflow-y-auto">{children}</div>
+        <div className="p-4 sm:p-6 flex-1 min-h-0 overflow-y-auto scroll-fluid-y scrollbar-thin-tv">{children}</div>
       </div>
     </div>
   );

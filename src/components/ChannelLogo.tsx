@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { flagEmoji } from '@/src/services/famelackApi';
 
 interface ChannelLogoProps {
@@ -190,6 +190,11 @@ function resolveNetworkTheme(name: string, category?: string): NetworkTheme {
 
 export function ChannelLogo({ name, country, logo, category }: ChannelLogoProps) {
   const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logo]);
+
   const safeLogo = logo && /^https?:\/\//i.test(logo) && !imgFailed ? logo : null;
   const theme = resolveNetworkTheme(name, category);
   const flag = country ? flagEmoji(country) : '';

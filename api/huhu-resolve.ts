@@ -56,6 +56,48 @@ async function resolveFromPortal(
   };
 }
 
+async function resolveFromPortalViaVpn(
+  host: string,
+  channelId: string,
+  vpnProxy: string
+): Promise<ResolvedPortalCandidate | null> {
+  const targetPlay = `https://${host}/live/play/${channelId}`;
+  const resolveApi = `https://${host}/live/resolve?url=${encodeURIComponent(targetPlay)}`;
+  try {
+    const resp = await openProxiedHttpStream(resolveApi, vpnProxy, { 'User-Agent': 'VAVOO/2.6' }, 3500);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      resp.cleanup();
+      return null;
+    }
+    const text = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      resp.stream.on('data', (c: Buffer) => {
+        total += c.length;
+        if (total <= 65536) chunks.push(c);
+      });
+      resp.stream.on('end', () => {
+        resp.cleanup();
+        resolve(Buffer.concat(chunks).toString('utf8'));
+      });
+      resp.stream.on('error', (err) => {
+        resp.cleanup();
+        reject(err);
+      });
+    });
+    const data = JSON.parse(text) as { url?: string; name?: string; format?: string };
+    if (!data?.url) return null;
+    return {
+      streamUrl: data.url,
+      name: data.name ?? '',
+      format: data.format ?? 'hls',
+      portal: host,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Lightweight parallel probe to verify if a resolved stream URL actually responds (200/206)
  * instead of returning an immediate 403/404 from an inactive /sunshine/ edge.
@@ -208,8 +250,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       ...PORTAL_HOSTS.filter((h) => h !== extracted.host),
     ];
 
-    // Query all 4 portals in parallel so failover across Huhu/Kool/Oha/Vavoo is fast (<3s total)
-    const settled = await Promise.allSettled(
+    // Query portals via VPN first when VPN is active (so IP-bound tokens match VPN exit IP),
+    // and also gather direct cloud candidates in case the free proxy blocks non-80/443 streaming ports (:8008).
+    const directPromise = Promise.allSettled(
       orderedHosts.map(async (host) => {
         const subController = new AbortController();
         const subTimer = setTimeout(() => subController.abort(), 3200);
@@ -224,16 +267,33 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       })
     );
 
-    const candidates: ResolvedPortalCandidate[] = [];
-    const seenCandidateUrls = new Set<string>();
-    for (const item of settled) {
-      if (item.status === 'fulfilled' && item.value && !seenCandidateUrls.has(item.value.streamUrl)) {
-        seenCandidateUrls.add(item.value.streamUrl);
-        candidates.push(item.value);
+    const vpnResolvePromise = validVpnProxy
+      ? Promise.allSettled(
+          orderedHosts.slice(0, 2).map((host) => resolveFromPortalViaVpn(host, extracted.id, validVpnProxy))
+        )
+      : Promise.resolve([] as PromiseSettledResult<ResolvedPortalCandidate | null>[]);
+
+    const [vpnSettled, directSettled] = await Promise.all([vpnResolvePromise, directPromise]);
+
+    const vpnCandidates: ResolvedPortalCandidate[] = [];
+    const seenVpnUrls = new Set<string>();
+    for (const item of vpnSettled) {
+      if (item.status === 'fulfilled' && item.value && !seenVpnUrls.has(item.value.streamUrl)) {
+        seenVpnUrls.add(item.value.streamUrl);
+        vpnCandidates.push(item.value);
       }
     }
 
-    if (candidates.length === 0) {
+    const directCandidates: ResolvedPortalCandidate[] = [];
+    const seenDirectUrls = new Set<string>();
+    for (const item of directSettled) {
+      if (item.status === 'fulfilled' && item.value && !seenDirectUrls.has(item.value.streamUrl)) {
+        seenDirectUrls.add(item.value.streamUrl);
+        directCandidates.push(item.value);
+      }
+    }
+
+    if (vpnCandidates.length === 0 && directCandidates.length === 0) {
       res.statusCode = 404;
       res.end(
         JSON.stringify({ error: 'Aucun flux actif trouvé sur Huhu.to / Kool.to / Oha.to / Vavoo.to' })
@@ -242,49 +302,76 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     }
 
     let primary: ResolvedPortalCandidate | null = null;
-    const verifiedWorking: ResolvedPortalCandidate[] = [];
-    const fallbackUnknown: ResolvedPortalCandidate[] = [];
+    let primaryUsesVpn = Boolean(validVpnProxy);
+    const orderedProxyUrls: string[] = [];
+    const seenFinalProxyUrls = new Set<string>();
+    const addProxyUrl = (u: string) => {
+      if (!seenFinalProxyUrls.has(u)) {
+        seenFinalProxyUrls.add(u);
+        orderedProxyUrls.push(u);
+      }
+    };
 
     if (!validVpnProxy) {
-      // Probe EVERY unique token URL in parallel (since kool/oha/vavoo issue distinct /sunshine/ tokens on the same IP)
       const statuses = await Promise.all(
-        candidates.map((cand) => probeResolvedStream(cand.streamUrl))
+        directCandidates.map((cand) => probeResolvedStream(cand.streamUrl))
       );
-      candidates.forEach((cand, idx) => {
+      const verifiedWorking: ResolvedPortalCandidate[] = [];
+      const fallbackUnknown: ResolvedPortalCandidate[] = [];
+      directCandidates.forEach((cand, idx) => {
         const status = statuses[idx];
-        if (status === 'ok') {
-          verifiedWorking.push(cand);
-          if (!primary) primary = cand;
-        } else if (status === 'unknown') {
-          fallbackUnknown.push(cand);
-        }
+        if (status === 'ok') verifiedWorking.push(cand);
+        else if (status === 'unknown') fallbackUnknown.push(cand);
       });
+      const allOrdered = [...verifiedWorking, ...fallbackUnknown];
+      primary = allOrdered[0] ?? null;
+      allOrdered.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, '')));
     } else {
-      // Probe up to 3 portal candidates directly via the active VPN tunnel
-      const vpnStatuses = await Promise.all(
-        candidates.slice(0, 3).map((cand) => probeResolvedStreamViaVpn(cand.streamUrl, validVpnProxy))
-      );
-      candidates.forEach((cand, idx) => {
-        const status = idx < vpnStatuses.length ? vpnStatuses[idx] : 'unknown';
-        if (status === 'ok') {
-          verifiedWorking.push(cand);
-          if (!primary) primary = cand;
-        } else if (status === 'unknown') {
-          fallbackUnknown.push(cand);
-        }
+      const poolToProbeViaVpn = vpnCandidates.length > 0 ? vpnCandidates : directCandidates.slice(0, 2);
+      const [vpnStatuses, directStatuses] = await Promise.all([
+        Promise.all(poolToProbeViaVpn.map((cand) => probeResolvedStreamViaVpn(cand.streamUrl, validVpnProxy))),
+        Promise.all(directCandidates.map((cand) => probeResolvedStream(cand.streamUrl))),
+      ]);
+
+      const vpnVerified: ResolvedPortalCandidate[] = [];
+      const vpnUnknown: ResolvedPortalCandidate[] = [];
+      poolToProbeViaVpn.forEach((cand, idx) => {
+        const st = vpnStatuses[idx];
+        if (st === 'ok') vpnVerified.push(cand);
+        else if (st === 'unknown') vpnUnknown.push(cand);
       });
-      if (!primary && fallbackUnknown.length === 0) {
-        // Keep first candidate as fallback in case the proxy throttled parallel probes
-        fallbackUnknown.push(candidates[0]);
+
+      const directVerified: ResolvedPortalCandidate[] = [];
+      const directUnknown: ResolvedPortalCandidate[] = [];
+      directCandidates.forEach((cand, idx) => {
+        const st = directStatuses[idx];
+        if (st === 'ok') directVerified.push(cand);
+        else if (st === 'unknown') directUnknown.push(cand);
+      });
+
+      if (vpnVerified.length > 0) {
+        primary = vpnVerified[0];
+        vpnVerified.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, validVpnProxy)));
+        vpnUnknown.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, validVpnProxy)));
+        directVerified.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, '')));
+      } else if (vpnUnknown.length > 0 && directVerified.length === 0) {
+        primary = vpnUnknown[0];
+        vpnUnknown.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, validVpnProxy)));
+        directUnknown.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, '')));
+      } else if (directVerified.length > 0) {
+        // Free proxy blocked non-standard streaming port (e.g. :8008) — start on verified cloud relay so channel plays immediately
+        primaryUsesVpn = false;
+        primary = directVerified[0];
+        directVerified.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, '')));
+        vpnUnknown.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, validVpnProxy)));
+      } else if (directUnknown.length > 0) {
+        primaryUsesVpn = false;
+        primary = directUnknown[0];
+        directUnknown.forEach((c) => addProxyUrl(toHlsProxyUrl(c.streamUrl, '')));
       }
     }
 
-    if (!primary && fallbackUnknown.length > 0) {
-      primary = fallbackUnknown[0];
-    }
-
-    if (!primary) {
-      // All resolved portals explicitly returned 403/404 (inactive event channel)
+    if (!primary || orderedProxyUrls.length === 0) {
       res.statusCode = 403;
       res.end(
         JSON.stringify({
@@ -294,22 +381,9 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    const allOrdered = [
-      primary,
-      ...verifiedWorking.filter((c) => c.streamUrl !== primary!.streamUrl),
-      ...fallbackUnknown.filter((c) => c.streamUrl !== primary!.streamUrl),
-    ];
-
-    const seenProxyTargets = new Set<string>([primary.streamUrl]);
-    const backupProxyUrls: string[] = [];
-    for (const c of allOrdered.slice(1)) {
-      if (!seenProxyTargets.has(c.streamUrl)) {
-        seenProxyTargets.add(c.streamUrl);
-        backupProxyUrls.push(toHlsProxyUrl(c.streamUrl, validVpnProxy));
-      }
-    }
-
-    const proxyUrl = toHlsProxyUrl(primary.streamUrl, validVpnProxy);
+    const proxyUrl = orderedProxyUrls[0]!;
+    const backupProxyUrls = orderedProxyUrls.slice(1);
+    void primaryUsesVpn;
 
     res.statusCode = 200;
     res.end(

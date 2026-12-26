@@ -79,14 +79,16 @@ export default async function handler(req: IncomingMessage & { body?: unknown },
 
         const result = await connectCountryRelayWithBackups(countryCode, relayId || undefined);
         if (!result) {
-          const isSandboxed = Boolean(process.env.HTTP_PROXY || process.env.HTTPS_PROXY);
+          const allRelays = await discoverVerifiedRelays(false).catch(() => []);
+          const isSandboxed =
+            allRelays.length === 0 && Boolean(process.env.HTTP_PROXY || process.env.HTTPS_PROXY);
           res.statusCode = 404;
           res.end(
             JSON.stringify({
               ok: false,
               error: isSandboxed
-                ? `L’environnement d’aperçu bloque les tunnels proxy externes vers ${countryCode}. Activez le « VPN Appareil » (section 3) sur votre appareil/navigateur ou déployez l’application sur Vercel/Netlify pour utiliser les relais pays.`
-                : `Aucun serveur relais actif vérifié pour ce pays (${countryCode}) pour le moment. Actualisez la liste, choisissez un autre pays ou saisissez un serveur proxy personnalisé.`,
+                ? `L’environnement d’aperçu bloque les tunnels proxy externes vers ${countryCode}.`
+                : `Aucun serveur relais actif vérifié pour ce pays (${countryCode}) pour le moment. Choisissez un pays proche (ex : France, Royaume-Uni, Allemagne, Espagne) ou saisissez un serveur proxy personnalisé.`,
             })
           );
           return;

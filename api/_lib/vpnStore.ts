@@ -104,7 +104,8 @@ export function openProxiedHttpStream(
   targetUrl: string,
   proxyUrlStr: string,
   extraHeaders: Record<string, string> = {},
-  timeoutMs = 10000
+  timeoutMs = 10000,
+  method: 'GET' | 'HEAD' = 'GET'
 ): Promise<ProxiedStreamResponse> {
   return new Promise((resolve, reject) => {
     const proxyUrl = isValidPublicProxyUrl(proxyUrlStr);
@@ -142,16 +143,28 @@ export function openProxiedHttpStream(
       const targetPort = Number(target.port || 443);
       const connectTarget = `${target.hostname}:${targetPort}`;
 
-      const handleConnectSuccess = (connectRes: http.IncomingMessage, socket: net.Socket) => {
+      const handleConnectSuccess = (connectRes: http.IncomingMessage, socket: net.Socket, head?: Buffer) => {
         if (connectRes.statusCode !== 200) {
           socket.destroy();
           done(new Error(`Relais HTTPS refusé (HTTP ${connectRes.statusCode})`));
           return;
         }
 
+        if (head && head.length > 0) {
+          socket.unshift(head);
+        }
+
         const tlsSocket = tls.connect({
           socket,
           servername: target.hostname,
+          rejectUnauthorized: false,
+        });
+        tlsSocket.setTimeout(timeoutMs);
+
+        tlsSocket.on('timeout', () => {
+          tlsSocket.destroy();
+          socket.destroy();
+          done(new Error('Délai TLS via le relais VPN expiré'));
         });
 
         tlsSocket.on('error', (err) => {
@@ -177,7 +190,7 @@ export function openProxiedHttpStream(
             hostname: target.hostname,
             port: targetPort,
             path: `${target.pathname}${target.search}`,
-            method: 'GET',
+            method,
             agent: customAgent,
             headers: reqHeaders,
             timeout: timeoutMs,
@@ -192,6 +205,7 @@ export function openProxiedHttpStream(
                 upReq.destroy();
                 tlsSocket.destroy();
                 socket.destroy();
+                customAgent.destroy();
               },
             });
           }
@@ -201,11 +215,13 @@ export function openProxiedHttpStream(
           upReq.destroy();
           tlsSocket.destroy();
           socket.destroy();
+          customAgent.destroy();
           done(new Error('Délai expiré via le relais VPN'));
         });
         upReq.on('error', (err) => {
           tlsSocket.destroy();
           socket.destroy();
+          customAgent.destroy();
           done(err);
         });
         upReq.end();
@@ -293,7 +309,7 @@ export function openProxiedHttpStream(
       {
         host: proxyHost,
         port: proxyPort,
-        method: 'GET',
+        method,
         path: target.href,
         headers: reqHeaders,
         timeout: timeoutMs,
@@ -408,9 +424,10 @@ export async function verifySingleRelay(
   const parsed = isValidPublicProxyUrl(proxyUrl);
   if (!parsed) return null;
 
-  const id = `${parsed.hostname}:${parsed.port || 80}`;
+  const defaultPort = parsed.protocol === 'https:' ? 443 : 80;
+  const port = Number(parsed.port || defaultPort);
+  const id = `${parsed.hostname}:${port}`;
   const normalizedProxy = parsed.href.replace(/\/$/, '');
-  const port = Number(parsed.port || 80);
 
   const probeHttps = async (): Promise<VerifiedVpnRelay | null> => {
     const started = Date.now();
@@ -756,7 +773,8 @@ export async function connectCountryRelayWithBackups(
       .filter((c) => {
         const parsed = isValidPublicProxyUrl(c.proxy);
         if (!parsed) return false;
-        const cid = `${parsed.hostname}:${parsed.port || 80}`;
+        const cDefaultPort = parsed.protocol === 'https:' ? 443 : 80;
+        const cid = `${parsed.hostname}:${parsed.port || cDefaultPort}`;
         return !excluded.has(cid) && !seenIds.has(cid);
       })
       .slice(0, 30);

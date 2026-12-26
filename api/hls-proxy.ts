@@ -97,7 +97,8 @@ async function openProxiedWithRedirects(
   targetUrl: string,
   vpnProxy: string,
   extraHeaders: Record<string, string>,
-  maxRedirects = 3
+  maxRedirects = 3,
+  method: 'GET' | 'HEAD' = 'GET'
 ): Promise<ProxiedStreamResponse> {
   const isPortalEdge = /\/sunshine\/|:8008\//i.test(targetUrl);
   const parsedOrigin = (() => {
@@ -128,7 +129,7 @@ async function openProxiedWithRedirects(
     let currentUrl = targetUrl;
     try {
       for (let hop = 0; hop <= maxRedirects; hop += 1) {
-        const resp = await openProxiedHttpStream(currentUrl, vpnProxy, uaProfiles[profileIdx], 9500);
+        const resp = await openProxiedHttpStream(currentUrl, vpnProxy, uaProfiles[profileIdx], 5500, method);
         if (
           resp.statusCode >= 300 &&
           resp.statusCode < 400 &&
@@ -315,76 +316,105 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     // Route genuinely through the selected verified country/custom proxy relay
     if (rawVpnProxy) {
-      const proxiedRes = await openProxiedWithRedirects(target, rawVpnProxy, extraHeaders);
-      activeProxiedCleanup = proxiedRes.cleanup;
-
-      if (proxiedRes.statusCode >= 400) {
-        proxiedRes.cleanup();
-        res.statusCode = proxiedRes.statusCode;
-        res.end(`Erreur flux via VPN (${proxiedRes.statusCode})`);
-        return;
+      const targetHint = classifyMediaResponse(target, '');
+      let proxiedRes: ProxiedStreamResponse | null = null;
+      let proxyFailedWithError: unknown = null;
+      try {
+        proxiedRes = await openProxiedWithRedirects(
+          target,
+          rawVpnProxy,
+          extraHeaders,
+          3,
+          req.method === 'HEAD' ? 'HEAD' : 'GET'
+        );
+      } catch (err) {
+        proxyFailedWithError = err;
       }
 
-      const rawCt = proxiedRes.headers['content-type'];
-      const contentType = Array.isArray(rawCt) ? rawCt[0] || '' : rawCt || '';
-      const finalUrl = proxiedRes.finalUrl || target;
-      const { isPlaylistCandidate } = classifyMediaResponse(finalUrl, contentType);
+      // Free open proxies frequently choke on high-bandwidth binary video segments (.ts/.m4s/.key)
+      // after the manifest has already passed geo-check via VPN. Rescue binary segments cleanly via regional headers.
+      if (
+        (proxyFailedWithError || (proxiedRes && proxiedRes.statusCode >= 500)) &&
+        targetHint.isDefinitelyBinary
+      ) {
+        if (proxiedRes) {
+          proxiedRes.cleanup();
+          proxiedRes = null;
+        }
+        // Fall through to regional cloud fetch below
+      } else if (proxyFailedWithError) {
+        throw proxyFailedWithError;
+      } else if (proxiedRes) {
+        activeProxiedCleanup = proxiedRes.cleanup;
 
-      if (req.method === 'HEAD') {
-        proxiedRes.cleanup();
-        res.statusCode = proxiedRes.statusCode === 206 ? 206 : 200;
-        res.setHeader('Content-Type', contentType || 'video/mp2t');
-        res.end();
-        return;
-      }
-
-      if (isPlaylistCandidate) {
-        const text = await readAllText(proxiedRes.stream);
-        proxiedRes.cleanup();
-        if (text.trimStart().startsWith('#EXTM3U')) {
-          const rewritten = rewritePlaylist(text, finalUrl, rawVpnProxy, vpnCountry);
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-          res.setHeader('Content-Length', String(Buffer.byteLength(rewritten, 'utf8')));
-          res.setHeader('Accept-Ranges', 'bytes');
-          res.setHeader('Cache-Control', 'no-store, no-cache');
-          res.end(rewritten);
+        if (proxiedRes.statusCode >= 400) {
+          proxiedRes.cleanup();
+          res.statusCode = proxiedRes.statusCode;
+          res.end(`Erreur flux via VPN (${proxiedRes.statusCode})`);
           return;
         }
-        res.statusCode = 200;
-        res.setHeader('Content-Type', contentType || 'text/plain; charset=utf-8');
-        res.end(text);
+
+        const rawCt = proxiedRes.headers['content-type'];
+        const contentType = Array.isArray(rawCt) ? rawCt[0] || '' : rawCt || '';
+        const finalUrl = proxiedRes.finalUrl || target;
+        const { isPlaylistCandidate } = classifyMediaResponse(finalUrl, contentType);
+
+        if (req.method === 'HEAD') {
+          proxiedRes.cleanup();
+          res.statusCode = proxiedRes.statusCode === 206 ? 206 : 200;
+          res.setHeader('Content-Type', contentType || 'video/mp2t');
+          res.end();
+          return;
+        }
+
+        if (isPlaylistCandidate) {
+          const text = await readAllText(proxiedRes.stream);
+          proxiedRes.cleanup();
+          if (text.trimStart().startsWith('#EXTM3U')) {
+            const rewritten = rewritePlaylist(text, finalUrl, rawVpnProxy, vpnCountry);
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+            res.setHeader('Content-Length', String(Buffer.byteLength(rewritten, 'utf8')));
+            res.setHeader('Accept-Ranges', 'bytes');
+            res.setHeader('Cache-Control', 'no-store, no-cache');
+            res.end(rewritten);
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Type', contentType || 'text/plain; charset=utf-8');
+          res.end(text);
+          return;
+        }
+
+        res.statusCode = proxiedRes.statusCode === 206 ? 206 : 200;
+        res.setHeader('Content-Type', contentType || 'video/mp2t');
+        res.setHeader('Cache-Control', 'no-store, no-cache');
+        if (typeof proxiedRes.headers['content-range'] === 'string') {
+          res.setHeader('Content-Range', proxiedRes.headers['content-range']);
+        }
+        if (typeof proxiedRes.headers['accept-ranges'] === 'string') {
+          res.setHeader('Accept-Ranges', proxiedRes.headers['accept-ranges']);
+        }
+
+        await new Promise<void>((resolve, reject) => {
+          proxiedRes!.stream.on('data', (chunk: Buffer) => {
+            resetIdleTimer(22000);
+            if (chunk.length > 0 && !res.writableEnded) {
+              res.write(chunk);
+            }
+          });
+          proxiedRes!.stream.on('end', () => {
+            proxiedRes!.cleanup();
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
+          proxiedRes!.stream.on('error', (err) => {
+            proxiedRes!.cleanup();
+            reject(err);
+          });
+        });
         return;
       }
-
-      res.statusCode = proxiedRes.statusCode === 206 ? 206 : 200;
-      res.setHeader('Content-Type', contentType || 'video/mp2t');
-      res.setHeader('Cache-Control', 'no-store, no-cache');
-      if (typeof proxiedRes.headers['content-range'] === 'string') {
-        res.setHeader('Content-Range', proxiedRes.headers['content-range']);
-      }
-      if (typeof proxiedRes.headers['accept-ranges'] === 'string') {
-        res.setHeader('Accept-Ranges', proxiedRes.headers['accept-ranges']);
-      }
-
-      await new Promise<void>((resolve, reject) => {
-        proxiedRes.stream.on('data', (chunk: Buffer) => {
-          resetIdleTimer(22000);
-          if (chunk.length > 0 && !res.writableEnded) {
-            res.write(chunk);
-          }
-        });
-        proxiedRes.stream.on('end', () => {
-          proxiedRes.cleanup();
-          if (!res.writableEnded) res.end();
-          resolve();
-        });
-        proxiedRes.stream.on('error', (err) => {
-          proxiedRes.cleanup();
-          reject(err);
-        });
-      });
-      return;
     }
 
     // Default cloud server fetch with SSRF-checked redirect loop & User-Agent / Referer retry on 403/406

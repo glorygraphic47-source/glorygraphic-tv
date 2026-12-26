@@ -129,7 +129,20 @@ export function LiveStreamModal({
   const failedIdsRef = useRef<Set<string>>(new Set());
   const triedHuhuRescueIdsRef = useRef<Set<string>>(new Set());
   const vpnRotationAttemptsRef = useRef(0);
+  const vpnCloudBypassRef = useRef(false);
   const streamMonitorRef = useRef(createStreamHealthMonitor());
+  const silentSwitchRef = useRef(false);
+  const prewarmedMirrorsRef = useRef<
+    Map<
+      string,
+      {
+        resolvedAt: number;
+        playUrl: string;
+        format: string;
+        backupProxyUrls: string[];
+      }
+    >
+  >(new Map());
 
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [pseudoFullscreen, setPseudoFullscreen] = useState(false);
@@ -246,6 +259,8 @@ export function LiveStreamModal({
     : 'Proxy VPN';
 
   const selectChannelFromUi = useCallback((nextChannel: FamelackChannel) => {
+    silentSwitchRef.current = false;
+    vpnCloudBypassRef.current = false;
     setActiveMirrorIndex(0);
     setForceYoutubeFallback(false);
     setStreamError(null);
@@ -400,11 +415,38 @@ export function LiveStreamModal({
       if (targetTag === 'INPUT' || targetTag === 'SELECT') return;
 
       if (isFullscreen) {
+        const wasHidden = !showFsControls && !showFsDrawer;
         revealFsControls();
+        if (
+          wasHidden &&
+          (e.key.startsWith('Arrow') ||
+            e.key === 'Up' ||
+            e.key === 'Down' ||
+            e.key === 'Left' ||
+            e.key === 'Right' ||
+            e.key === 'Enter' ||
+            e.key === 'Select' ||
+            e.key === 'DPadCenter')
+        ) {
+          window.requestAnimationFrame(() => {
+            const firstBtn = containerRef.current?.querySelector<HTMLButtonElement>(
+              '[aria-label="Barre de zapping rapide en plein écran"] button:not([disabled])'
+            );
+            firstBtn?.focus({ preventScroll: true });
+          });
+        }
       }
 
-      if (e.key === 'Escape') {
-        if (document.fullscreenElement) {
+      if (
+        e.key === 'Escape' ||
+        e.key === 'GoBack' ||
+        e.key === 'XF86Back' ||
+        e.key === 'BrowserBack'
+      ) {
+        e.preventDefault();
+        if (isFullscreen && showFsDrawer) {
+          setShowFsDrawer(false);
+        } else if (document.fullscreenElement) {
           void document.exitFullscreen?.();
         } else if (pseudoFullscreen) {
           setPseudoFullscreen(false);
@@ -424,7 +466,17 @@ export function LiveStreamModal({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [channel, canZap, handleZap, onClose, isFullscreen, pseudoFullscreen, revealFsControls]);
+  }, [
+    channel,
+    canZap,
+    handleZap,
+    onClose,
+    isFullscreen,
+    pseudoFullscreen,
+    showFsControls,
+    showFsDrawer,
+    revealFsControls,
+  ]);
 
   const streamMirrors = useMemo(() => {
     if (!effectiveChannel) return [];
@@ -475,7 +527,9 @@ export function LiveStreamModal({
     if (effectiveChannelId) {
       streamMonitorRef.current.reset(effectiveChannelId);
     }
+    silentSwitchRef.current = false;
     vpnRotationAttemptsRef.current = 0;
+    vpnCloudBypassRef.current = false;
     setActiveMirrorIndex(0);
     setForceYoutubeFallback(false);
     setStreamError(null);
@@ -484,7 +538,109 @@ export function LiveStreamModal({
     setHlsLevels([]);
     setSelectedHlsLevel(-1);
     setHlsModeLabel('');
-  }, [effectiveChannelId]);
+  }, [effectiveChannelId, activeVpnProxy, isDeviceVpn]);
+
+  // Agent silencieux de pré-chargement et maintien des fréquences de secours en arrière-plan
+  // (mis en pause quand le VPN actif est prioritaire pour préserver le tunnel VPN).
+  useEffect(() => {
+    if (!effectiveChannelId || youtubeEmbed || activeVpnProxy) return;
+    const mirrors = streamMirrorsRef.current;
+    if (mirrors.length === 0) return;
+
+    const controller = new AbortController();
+
+    const prewarmFrequencies = async () => {
+      if (controller.signal.aborted || document.hidden) return;
+      const vpnKey = activeVpnProxy || 'direct';
+      const now = Date.now();
+
+      // 1. Pré-résolution / sondage silencieux des fréquences miroirs de secours (jusqu'à 3)
+      const alternateIndices = mirrors
+        .map((_, idx) => idx)
+        .filter((idx) => idx !== activeMirrorIndex)
+        .slice(0, 3);
+
+      for (const idx of alternateIndices) {
+        if (controller.signal.aborted) return;
+        const m = mirrors[idx];
+        const cacheKey = `${effectiveChannelId}::${idx}::${vpnKey}`;
+        const existing = prewarmedMirrorsRef.current.get(cacheKey);
+        if (existing && now - existing.resolvedAt < 65_000) continue;
+
+        try {
+          if (m.type === 'huhu') {
+            const res = await resolveHuhuStream(m.url, undefined);
+            if (!controller.signal.aborted && res.proxyUrl) {
+              prewarmedMirrorsRef.current.set(cacheKey, {
+                resolvedAt: Date.now(),
+                playUrl: res.proxyUrl,
+                format: res.format || 'hls',
+                backupProxyUrls: res.backupProxyUrls ?? [],
+              });
+            }
+          } else {
+            const relayUrl = buildHlsProxyUrl(m.url, undefined);
+            const probeRes = await fetch(relayUrl, {
+              method: 'HEAD',
+              signal: controller.signal,
+            });
+            if (!controller.signal.aborted && probeRes.ok) {
+              prewarmedMirrorsRef.current.set(cacheKey, {
+                resolvedAt: Date.now(),
+                playUrl: relayUrl,
+                format: 'hls',
+                backupProxyUrls: [],
+              });
+            }
+          }
+        } catch {
+          // Pré-chargement silencieux en arrière-plan
+        }
+      }
+
+      // 2. Maintien silencieux d'un jeton frais pour la fréquence active (si Huhu/Kool/Oha/Vavoo)
+      const activeMirror = mirrors[activeMirrorIndex];
+      if (!controller.signal.aborted && activeMirror?.type === 'huhu') {
+        const refreshKey = `${effectiveChannelId}::refresh::${activeMirrorIndex}::${vpnKey}`;
+        const existingRefresh = prewarmedMirrorsRef.current.get(refreshKey);
+        if (!existingRefresh || Date.now() - existingRefresh.resolvedAt >= 70_000) {
+          try {
+            const fresh = await resolveHuhuStream(activeMirror.url, undefined);
+            if (!controller.signal.aborted && fresh.proxyUrl) {
+              prewarmedMirrorsRef.current.set(refreshKey, {
+                resolvedAt: Date.now(),
+                playUrl: fresh.proxyUrl,
+                format: fresh.format || 'hls',
+                backupProxyUrls: fresh.backupProxyUrls ?? [],
+              });
+            }
+          } catch {
+            // Maintien silencieux en arrière-plan
+          }
+        }
+      }
+
+      // Nettoyage léger du cache en mémoire
+      if (prewarmedMirrorsRef.current.size > 48) {
+        const firstKey = prewarmedMirrorsRef.current.keys().next().value;
+        if (firstKey) prewarmedMirrorsRef.current.delete(firstKey);
+      }
+    };
+
+    const initialTimer = window.setTimeout(() => {
+      void prewarmFrequencies();
+    }, 2200);
+
+    const intervalTimer = window.setInterval(() => {
+      void prewarmFrequencies();
+    }, 75_000);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalTimer);
+    };
+  }, [effectiveChannelId, youtubeEmbed, activeMirrorIndex, activeVpnProxy]);
 
   // Cycle de lecture continue + surveillance anti-gel (Watchdog + Basculement miroir automatique)
   useEffect(() => {
@@ -562,14 +718,16 @@ export function LiveStreamModal({
       ]);
     };
 
+    const effectiveVpnProxy = vpnCloudBypassRef.current ? undefined : activeVpnProxy;
+
     const handlePlaybackFailure = async (reason: string) => {
       if (cancelled) return;
       if (activeMirrorIndex + 1 < mirrors.length) {
-        setStatusNote(`Basculement automatique vers le serveur ${activeMirrorIndex + 2}…`);
+        silentSwitchRef.current = true;
         setActiveMirrorIndex((idx) => idx + 1);
         return;
       }
-      if (activeVpnProxy) {
+      if (effectiveVpnProxy) {
         if (
           vpnSettings?.mode === 'country_relay' &&
           vpnRotationAttemptsRef.current < 2 &&
@@ -580,9 +738,18 @@ export function LiveStreamModal({
           const rotated = await onRotateVpnRelayRef.current();
           if (cancelled) return;
           if (rotated) {
+            silentSwitchRef.current = false;
             setActiveMirrorIndex(0);
             return;
           }
+        }
+        // Si les relais proxy gratuits bloquent ce flux/port (ex : port :8008 ou CDN), bascule proprement via le relais régional
+        if (!vpnCloudBypassRef.current) {
+          vpnCloudBypassRef.current = true;
+          silentSwitchRef.current = true;
+          setActiveMirrorIndex(0);
+          setReloadNonce((n) => n + 1);
+          return;
         }
         setLoadingStream(false);
         setStreamError(
@@ -605,7 +772,7 @@ export function LiveStreamModal({
         null
       );
       if (replacement) {
-        setStatusNote(`Reprise sur une chaîne équivalente (${replacement.name})…`);
+        silentSwitchRef.current = true;
         onSelectChannelRef.current(replacement);
         return;
       }
@@ -613,7 +780,6 @@ export function LiveStreamModal({
       const brokenNorm = normalizeChannelName(currentCh.name);
       if (brokenNorm && !triedHuhuRescueIdsRef.current.has(currentCh.nanoid)) {
         triedHuhuRescueIdsRef.current.add(currentCh.nanoid);
-        setStatusNote('Recherche automatique d’un autre flux actif…');
         try {
           const { channels: candidates } = await fetchHuhuChannels({ search: brokenNorm });
           if (cancelled) return;
@@ -639,6 +805,7 @@ export function LiveStreamModal({
               return looseTokens.length > 0 && looseTokens.every((t) => candNorm.includes(t));
             });
           if (looseRescue) {
+            silentSwitchRef.current = true;
             onSelectChannelRef.current(looseRescue);
             return;
           }
@@ -663,7 +830,11 @@ export function LiveStreamModal({
     };
 
     const resolveAndPlay = async () => {
-      setLoadingStream(true);
+      const isSilentBackgroundSwitch = silentSwitchRef.current;
+      silentSwitchRef.current = false;
+      if (!isSilentBackgroundSwitch) {
+        setLoadingStream(true);
+      }
       try {
         let playUrl = '';
         let resolvedFormat = 'hls';
@@ -671,42 +842,60 @@ export function LiveStreamModal({
         let tokenRefreshUsed = false;
 
         const vpnCountryCode = vpnSettings?.activeRelay?.countryCode;
+        const vpnKey = effectiveVpnProxy || 'direct';
+        const prewarmKey = `${currentCh.nanoid}::${activeMirrorIndex}::${vpnKey}`;
+        const prewarmed = !effectiveVpnProxy ? prewarmedMirrorsRef.current.get(prewarmKey) : undefined;
+        const hasFreshPrewarm = Boolean(
+          prewarmed && Date.now() - prewarmed.resolvedAt < 110_000
+        );
+
         const serverRelayUrl =
           mirror.type === 'stream'
-            ? buildHlsProxyUrl(mirror.url, activeVpnProxy, vpnCountryCode)
+            ? buildHlsProxyUrl(mirror.url, effectiveVpnProxy, vpnCountryCode)
             : '';
         const directHttpsBackup =
-          !activeVpnProxy && mirror.type === 'stream' && /^https:\/\//i.test(mirror.url)
+          !effectiveVpnProxy && mirror.type === 'stream' && /^https:\/\//i.test(mirror.url)
             ? mirror.url
             : '';
 
         if (mirror.type === 'huhu') {
           setStatusNote(
-            activeVpnProxy
+            effectiveVpnProxy
               ? `Tunnel VPN actif : ${vpnRelayLabelRef.current}`
               : isDeviceVpn
                 ? 'VPN Appareil actif'
                 : ''
           );
-          const res = await resolveHuhuStream(mirror.url, activeVpnProxy);
-          if (cancelled) return;
-          playUrl = res.proxyUrl;
-          resolvedFormat = res.format || 'hls';
-          backupHuhuUrls = res.backupProxyUrls ?? [];
-          if (vpnCountryCode && activeVpnProxy) {
-            playUrl = `${playUrl}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`;
-            backupHuhuUrls = backupHuhuUrls.map((u) => `${u}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`);
-          } else if (isDeviceVpn && /^https:\/\//i.test(res.streamUrl)) {
-            backupHuhuUrls = [...backupHuhuUrls, res.streamUrl];
+          if (hasFreshPrewarm && prewarmed) {
+            prewarmedMirrorsRef.current.delete(prewarmKey);
+            playUrl = prewarmed.playUrl;
+            resolvedFormat = prewarmed.format || 'hls';
+            backupHuhuUrls = [...prewarmed.backupProxyUrls];
+          } else {
+            const res = await resolveHuhuStream(mirror.url, effectiveVpnProxy);
+            if (cancelled) return;
+            playUrl = res.proxyUrl;
+            resolvedFormat = res.format || 'hls';
+            backupHuhuUrls = res.backupProxyUrls ?? [];
           }
-        } else if (activeVpnProxy) {
-          playUrl = buildHlsProxyUrl(mirror.url, activeVpnProxy, vpnCountryCode);
+          if (vpnCountryCode && effectiveVpnProxy) {
+            if (!playUrl.includes('vpnCountry=')) {
+              playUrl = `${playUrl}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`;
+            }
+            backupHuhuUrls = backupHuhuUrls.map((u) =>
+              u.includes('vpnCountry=') ? u : `${u}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`
+            );
+          }
+        } else if (effectiveVpnProxy) {
+          playUrl = buildHlsProxyUrl(mirror.url, effectiveVpnProxy, vpnCountryCode);
           setStatusNote(`Tunnel VPN actif : ${vpnRelayLabelRef.current}`);
         } else if (isDeviceVpn) {
-          playUrl = mirror.url;
+          const isHttpMixedContent =
+            window.location.protocol === 'https:' && /^http:\/\//i.test(mirror.url);
+          playUrl = isHttpMixedContent ? serverRelayUrl : mirror.url;
           setStatusNote('VPN Appareil actif');
         } else {
-          playUrl = serverRelayUrl;
+          playUrl = hasFreshPrewarm && prewarmed ? prewarmed.playUrl : serverRelayUrl;
           setStatusNote('');
         }
 
@@ -793,18 +982,28 @@ export function LiveStreamModal({
             if (cancelled) return;
             if (backupHuhuUrls.length > 0) {
               const nextBackup = backupHuhuUrls.shift()!;
-              setStatusNote('Basculement continu sur portail miroir…');
               attachNativePlayback(nextBackup);
               return;
             }
             if (mirror.type === 'huhu' && !tokenRefreshUsed) {
               tokenRefreshUsed = true;
-              setStatusNote('Actualisation automatique du flux…');
+              const refreshKey = `${currentCh.nanoid}::refresh::${activeMirrorIndex}::direct`;
+              const preRefreshed = !activeVpnProxy ? prewarmedMirrorsRef.current.get(refreshKey) : undefined;
+              if (preRefreshed && Date.now() - preRefreshed.resolvedAt < 110_000) {
+                prewarmedMirrorsRef.current.delete(refreshKey);
+                backupHuhuUrls = [...preRefreshed.backupProxyUrls];
+                attachNativePlayback(preRefreshed.playUrl);
+                return;
+              }
               try {
-                const refreshed = await resolveHuhuStream(mirror.url, activeVpnProxy);
+                const refreshed = await resolveHuhuStream(mirror.url, effectiveVpnProxy);
                 if (cancelled) return;
-                backupHuhuUrls = refreshed.backupProxyUrls ?? [];
-                attachNativePlayback(refreshed.proxyUrl);
+                const withCountry = (u: string) =>
+                  vpnCountryCode && effectiveVpnProxy && !u.includes('vpnCountry=')
+                    ? `${u}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`
+                    : u;
+                backupHuhuUrls = (refreshed.backupProxyUrls ?? []).map(withCountry);
+                attachNativePlayback(withCountry(refreshed.proxyUrl));
                 return;
               } catch {
                 // Continue vers les replis suivants
@@ -814,7 +1013,6 @@ export function LiveStreamModal({
               serverRelayUrl &&
               videoEl.src !== new URL(serverRelayUrl, window.location.origin).href
             ) {
-              setStatusNote('Basculement sur le relais sécurisé…');
               videoEl.src = serverRelayUrl;
               return;
             }
@@ -824,7 +1022,6 @@ export function LiveStreamModal({
               videoEl.src !== new URL(directHttpsBackup, window.location.href).href
             ) {
               triedDirectNative = true;
-              setStatusNote('Tentative de secours directe…');
               videoEl.src = directHttpsBackup;
               return;
             }
@@ -844,7 +1041,6 @@ export function LiveStreamModal({
                 lastProgressTime = Date.now();
                 if (softStallRecoveries < 1) {
                   softStallRecoveries += 1;
-                  setStatusNote('Stabilisation automatique de la lecture…');
                   try {
                     v.load();
                     attemptPlayVideo();
@@ -854,11 +1050,10 @@ export function LiveStreamModal({
                 } else if (backupHuhuUrls.length > 0) {
                   softStallRecoveries = 0;
                   const nextBackup = backupHuhuUrls.shift()!;
-                  setStatusNote('Gel détecté · basculement vers le flux de secours…');
                   attachNativePlayback(nextBackup);
                 } else if (activeMirrorIndex + 1 < mirrors.length) {
                   softStallRecoveries = 0;
-                  setStatusNote('Gel détecté · passage au serveur suivant…');
+                  silentSwitchRef.current = true;
                   setActiveMirrorIndex((idx) => idx + 1);
                 }
               }
@@ -937,25 +1132,36 @@ export function LiveStreamModal({
               if (cancelled) return;
               if (backupHuhuUrls.length > 0) {
                 const nextBackup = backupHuhuUrls.shift()!;
-                setStatusNote('Basculement continu sur portail miroir…');
                 hls.destroy();
                 startHls(nextBackup);
                 return;
               }
-              // Renouvelle automatiquement le jeton Huhu/Vavoo s'il a expiré en cours de diffusion
+              // Renouvelle automatiquement en arrière-plan le jeton Huhu/Vavoo s'il a expiré
               if (
                 mirror.type === 'huhu' &&
                 !tokenRefreshUsed &&
                 (httpStatus === 403 || httpStatus === 404 || httpStatus === 410)
               ) {
                 tokenRefreshUsed = true;
-                setStatusNote('Actualisation automatique du flux en cours…');
-                try {
-                  const refreshed = await resolveHuhuStream(mirror.url, activeVpnProxy);
-                  if (cancelled) return;
-                  backupHuhuUrls = refreshed.backupProxyUrls ?? [];
+                const refreshKey = `${currentCh.nanoid}::refresh::${activeMirrorIndex}::direct`;
+                const preRefreshed = !activeVpnProxy ? prewarmedMirrorsRef.current.get(refreshKey) : undefined;
+                if (preRefreshed && Date.now() - preRefreshed.resolvedAt < 110_000) {
+                  prewarmedMirrorsRef.current.delete(refreshKey);
+                  backupHuhuUrls = [...preRefreshed.backupProxyUrls];
                   hls.destroy();
-                  startHls(refreshed.proxyUrl);
+                  startHls(preRefreshed.playUrl);
+                  return;
+                }
+                try {
+                  const refreshed = await resolveHuhuStream(mirror.url, effectiveVpnProxy);
+                  if (cancelled) return;
+                  const withCountry = (u: string) =>
+                    vpnCountryCode && effectiveVpnProxy && !u.includes('vpnCountry=')
+                      ? `${u}&vpnCountry=${encodeURIComponent(vpnCountryCode)}`
+                      : u;
+                  backupHuhuUrls = (refreshed.backupProxyUrls ?? []).map(withCountry);
+                  hls.destroy();
+                  startHls(withCountry(refreshed.proxyUrl));
                   return;
                 } catch {
                   // Continue vers les autres replis
@@ -963,14 +1169,12 @@ export function LiveStreamModal({
               }
               if (!triedRelayFallback && serverRelayUrl && targetUrl !== serverRelayUrl) {
                 triedRelayFallback = true;
-                setStatusNote('Basculement sur le relais sécurisé…');
                 hls.destroy();
                 startHls(serverRelayUrl);
                 return;
               }
               if (!triedDirectHttpsBackup && directHttpsBackup && targetUrl !== directHttpsBackup) {
                 triedDirectHttpsBackup = true;
-                setStatusNote('Tentative de secours directe…');
                 hls.destroy();
                 startHls(directHttpsBackup);
                 return;
@@ -1041,7 +1245,6 @@ export function LiveStreamModal({
                   ) {
                     nonFatalCodecGlitches = 0;
                     mediaRecoveryAttempts += 1;
-                    setStatusNote('Stabilisation de l’image vidéo…');
                     hls.recoverMediaError();
                   }
                 }
@@ -1056,7 +1259,6 @@ export function LiveStreamModal({
                 mediaRecoveryAttempts < 3
               ) {
                 mediaRecoveryAttempts += 1;
-                setStatusNote('Correction du décodeur vidéo…');
                 if (mediaRecoveryAttempts === 2 && canPlayNativeHls && !triedNativeFallback) {
                   triedNativeFallback = true;
                   hls.destroy();
@@ -1075,8 +1277,7 @@ export function LiveStreamModal({
                 networkRecoveryAttempts < 2
               ) {
                 networkRecoveryAttempts += 1;
-                const decision = streamMonitorRef.current.registerFailure(currentCh, httpStatus);
-                setStatusNote(decision.health.recoveryNote || 'Reconnexion automatique au flux…');
+                streamMonitorRef.current.registerFailure(currentCh, httpStatus);
                 hls.startLoad();
                 return;
               }
@@ -1107,7 +1308,7 @@ export function LiveStreamModal({
             hls.attachMedia(videoEl);
           };
 
-          // Watchdog anti-coupure & anti-carrés verts : détecte gels (> 7,5s) et frames corrompues
+          // Watchdog silencieux anti-coupure & anti-carrés verts : détecte gels (> 7,5s) et frames corrompues
           stallWatchdogTimer = window.setInterval(() => {
             if (cancelled) return;
             const v = videoRef.current;
@@ -1117,7 +1318,7 @@ export function LiveStreamModal({
               return;
             }
 
-            // 1. Surveillance des trames corrompues (écran vert / carrés verts YUV)
+            // 1. Surveillance silencieuse des trames corrompues (écran vert / carrés verts YUV)
             if (typeof v.getVideoPlaybackQuality === 'function') {
               const q = v.getVideoPlaybackQuality();
               const corrupted = q?.corruptedVideoFrames ?? 0;
@@ -1125,12 +1326,10 @@ export function LiveStreamModal({
                 lastCorruptedFrames = corrupted;
                 if (hls && frameCorruptionRecoveries < 2) {
                   frameCorruptionRecoveries += 1;
-                  setStatusNote('Correction automatique de l’image…');
                   hls.recoverMediaError();
                   return;
                 }
                 if (canPlayNativeHls && hls) {
-                  setStatusNote('Passage au décodeur natif TV…');
                   hls.destroy();
                   hlsRef.current = null;
                   setHlsModeLabel('HLS Natif');
@@ -1139,7 +1338,6 @@ export function LiveStreamModal({
                 }
                 if (backupHuhuUrls.length > 0 && hls) {
                   const nextBackup = backupHuhuUrls.shift()!;
-                  setStatusNote('Image instable · passage au flux miroir…');
                   hls.destroy();
                   startHls(nextBackup);
                   return;
@@ -1149,13 +1347,12 @@ export function LiveStreamModal({
               }
             }
 
-            // 2. Surveillance des gels silencieux
+            // 2. Surveillance silencieuse des gels et changement de fréquence automatique
             const stalledMs = Date.now() - lastProgressTime;
             if (stalledMs >= 7500 && v.readyState < 3) {
               if (softStallRecoveries < 1 && hls) {
                 softStallRecoveries += 1;
                 lastProgressTime = Date.now();
-                setStatusNote('Stabilisation automatique de la lecture…');
                 if (typeof hls.liveSyncPosition === 'number' && Number.isFinite(hls.liveSyncPosition)) {
                   try {
                     v.currentTime = hls.liveSyncPosition;
@@ -1170,11 +1367,10 @@ export function LiveStreamModal({
                 softStallRecoveries = 0;
                 if (backupHuhuUrls.length > 0 && hls) {
                   const nextBackup = backupHuhuUrls.shift()!;
-                  setStatusNote('Gel détecté · basculement vers le flux de secours…');
                   hls.destroy();
                   startHls(nextBackup);
                 } else if (activeMirrorIndex + 1 < mirrors.length) {
-                  setStatusNote('Gel détecté · passage au serveur suivant…');
+                  silentSwitchRef.current = true;
                   setActiveMirrorIndex((idx) => idx + 1);
                 }
               }
@@ -1243,13 +1439,13 @@ export function LiveStreamModal({
         ref={isActive ? activeItemRef : undefined}
         type="button"
         onClick={() => selectChannelFromUi(item)}
-        className={`block w-full text-left rounded-lg p-2 border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
+        className={`block w-full min-w-0 overflow-hidden text-left rounded-lg p-2 border transition-colors focus-visible:outline-2 focus-visible:outline-cyan-400 ${
           isActive
             ? 'bg-cyan-400/15 border-cyan-400/65 text-white'
             : 'bg-[#111827] hover:bg-[#172135] border-white/10 text-slate-200'
         }`}
       >
-        <div className="flex items-center gap-2.5 w-full min-w-0">
+        <div className="flex items-center gap-2.5 w-full min-w-0 overflow-hidden">
           <ChannelLogo
             name={item.name}
             country={item.country}
@@ -1465,7 +1661,9 @@ export function LiveStreamModal({
                               failedIdsRef.current.delete(effectiveChannel.nanoid);
                               triedHuhuRescueIdsRef.current.delete(effectiveChannel.nanoid);
                             }
+                            silentSwitchRef.current = false;
                             vpnRotationAttemptsRef.current = 0;
+                            vpnCloudBypassRef.current = false;
                             setForceYoutubeFallback(false);
                             setActiveMirrorIndex(0);
                             setReloadNonce((n) => n + 1);
@@ -1622,7 +1820,7 @@ export function LiveStreamModal({
                       />
                     </div>
                   </div>
-                  <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y p-2 space-y-1.5">
+                  <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y scrollbar-thin-tv p-2 space-y-1.5">
                     {visibleSidebarChannels.map(renderChannelRow)}
                     {filteredPlaylist.length > sidebarLimit && (
                       <button
@@ -1639,7 +1837,7 @@ export function LiveStreamModal({
             </div>
 
             {!isFullscreen && (
-              <div className="shrink-0 bg-[#0b101b] border-t border-white/10 px-3 sm:px-4 py-2.5 space-y-2 overflow-y-auto scroll-fluid-y max-h-40">
+              <div className="shrink-0 bg-[#0b101b] border-t border-white/10 px-3 sm:px-4 py-2.5 space-y-2 overflow-y-auto scroll-fluid-y scrollbar-thin-tv max-h-40">
                 <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
                   <div className="flex items-center gap-2 flex-wrap">
                     <button
@@ -1718,7 +1916,10 @@ export function LiveStreamModal({
                           <button
                             key={idx}
                             type="button"
-                            onClick={() => setActiveMirrorIndex(idx)}
+                            onClick={() => {
+                              silentSwitchRef.current = false;
+                              setActiveMirrorIndex(idx);
+                            }}
                             className={`px-2.5 py-1 rounded-md font-mono text-[11px] font-bold transition-colors ${
                               idx === activeMirrorIndex
                                 ? 'bg-cyan-400 text-[#0A0E14]'
@@ -1733,7 +1934,10 @@ export function LiveStreamModal({
 
                     <button
                       type="button"
-                      onClick={() => setReloadNonce((n) => n + 1)}
+                      onClick={() => {
+                        silentSwitchRef.current = false;
+                        setReloadNonce((n) => n + 1);
+                      }}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-cyan-300 font-semibold"
                       title="Recharger et rafraîchir le flux actuel"
                     >
@@ -1792,7 +1996,7 @@ export function LiveStreamModal({
                 </div>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y p-2 space-y-1.5">
+              <div className="flex-1 min-h-0 overflow-y-auto scroll-fluid-y scrollbar-thin-tv p-2 space-y-1.5">
                 {visibleSidebarChannels.length === 0 ? (
                   <p className="text-xs text-slate-400 text-center py-6">
                     Aucune chaîne ne correspond à « {sidebarQuery} ».

@@ -12,6 +12,7 @@ import matchBroadcastersHandler from './api/match-broadcasters.ts';
 import footChannelsHandler from './api/foot-channels.ts';
 import vpnRelayHandler from './api/vpn-relay.ts';
 import matchVideosHandler from './api/match-videos.ts';
+import worldIptvHandler from './api/world-iptv.ts';
 
 async function startServer() {
   const app = express();
@@ -50,6 +51,9 @@ async function startServer() {
   });
   app.get('/api/match-videos', (req, res) => {
     void matchVideosHandler(req, res);
+  });
+  app.get('/api/world-iptv', (req, res) => {
+    void worldIptvHandler(req, res);
   });
 
   if (process.env.NODE_ENV !== 'production') {

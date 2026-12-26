@@ -331,6 +331,7 @@ export function VpnSettingsModal({
             </span>
           </div>
 
+          <div className="max-h-60 overflow-y-auto scroll-fluid-y scrollbar-thin-tv pr-1">
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
             {countries.map((c) => {
               const count = relayCountByCountry.get(c.code) ?? 0;
@@ -374,6 +375,7 @@ export function VpnSettingsModal({
                 </button>
               );
             })}
+          </div>
           </div>
 
           {/* Available verified server nodes for the selected country */}

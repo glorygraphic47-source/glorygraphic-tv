@@ -19,6 +19,8 @@ export interface FamelackChannel {
   spokenLangLabel?: string;
   footCategory?: string;
   footCategoryLabel?: string;
+  specialCategory?: string;
+  specialCategoryLabel?: string;
   portalName?: string;
   mirrorCount?: number;
 }

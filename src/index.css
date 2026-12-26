@@ -156,6 +156,41 @@ html.no-flex-gap .flex-col.gap-4 > * + * {
   display: none;
 }
 
+.scrollbar-thin-tv {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(34, 211, 238, 0.45) rgba(255, 255, 255, 0.06);
+}
+
+.scrollbar-thin-tv::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.scrollbar-thin-tv::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.05);
+  border-radius: 9999px;
+}
+
+.scrollbar-thin-tv::-webkit-scrollbar-thumb {
+  background: rgba(34, 211, 238, 0.45);
+  border-radius: 9999px;
+}
+
+.scrollbar-thin-tv::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.7);
+}
+
+/* Surbrillance nette lors de la navigation à la télécommande (flèches / D-pad Smart TV) */
+html.tv-nav-active button:focus,
+html.tv-nav-active a:focus,
+html.tv-nav-active input:focus,
+html.tv-nav-active select:focus,
+html.tv-nav-active [tabindex]:focus {
+  outline: 2px solid #22d3ee !important;
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.25);
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
