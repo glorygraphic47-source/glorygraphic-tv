@@ -236,7 +236,7 @@ export function UnifiedChannelsPalette({
   // ===== COLONNE 1 : CHAÎNES INTERNATIONALES PAR PAYS =====
   const [countryQuery, setCountryQuery] = useState('');
   const [showCountryPicker, setShowCountryPicker] = useState(false);
-  const [countryListVisible, setCountryListVisible] = useState(36);
+  const [countryListVisible, setCountryListVisible] = useState(300);
   const [worldVisible, setWorldVisible] = useState(WORLD_PAGE_STEP);
   const lastAutoCountryRef = useRef<string>('');
 
@@ -373,19 +373,41 @@ export function UnifiedChannelsPalette({
     }
   }, [specialPool, onSpecialChannelsLoaded]);
 
+  const extraCountByCountry = useMemo(() => {
+    const map = new Map<string, number>();
+    const add = (rawCode?: string) => {
+      const c = (rawCode || '').trim().toLowerCase();
+      if (!c) return;
+      const code = c === 'gb' ? 'uk' : c;
+      map.set(code, (map.get(code) ?? 0) + 1);
+    };
+    specialPool.forEach((ch) => add(ch.country));
+    strictSportsPool.forEach((ch) => add(ch.country));
+    return map;
+  }, [specialPool, strictSportsPool]);
+
+  const enrichedCountries = useMemo(
+    () =>
+      countries.map((c) => {
+        const extraCount = extraCountByCountry.get(c.code) ?? 0;
+        return extraCount > c.channelCount ? { ...c, channelCount: extraCount } : c;
+      }),
+    [countries, extraCountByCountry]
+  );
+
   // Reconnaissance automatique du pays tapé dans la colonne 1
   const matchedCountries = useMemo(
-    () => findMatchingCountries(countries, countryQuery),
-    [countries, countryQuery]
+    () => findMatchingCountries(enrichedCountries, countryQuery),
+    [enrichedCountries, countryQuery]
   );
 
   const browsableCountries = useMemo(
-    () => (normalizeSearchText(countryQuery).length > 0 ? matchedCountries : countries),
-    [countryQuery, matchedCountries, countries]
+    () => (normalizeSearchText(countryQuery).length > 0 ? matchedCountries : enrichedCountries),
+    [countryQuery, matchedCountries, enrichedCountries]
   );
 
   useEffect(() => {
-    setCountryListVisible(36);
+    setCountryListVisible(300);
   }, [countryQuery, showCountryPicker]);
 
   useEffect(() => {
@@ -411,9 +433,35 @@ export function UnifiedChannelsPalette({
   const activeCountryName =
     countryNameMap.get(activeCountryCode) || getCountryFrenchName(activeCountryCode);
 
+  const mergedWorldChannels = useMemo(() => {
+    const seen = new Map<string, FamelackChannel>();
+    const addChannel = (ch: FamelackChannel) => {
+      const key =
+        normalizeSearchText(ch.name)
+          .replace(/\b(fhd|uhd|hd|sd|4k|1080p|720p|480p|live|stream)\b/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim() || ch.nanoid;
+      if (!seen.has(key)) {
+        seen.set(key, ch);
+      }
+    };
+
+    worldChannels.forEach(addChannel);
+
+    specialPool.forEach((ch) => {
+      const cc = (ch.country || '').trim().toLowerCase();
+      const norm = cc === 'gb' ? 'uk' : cc;
+      if (norm === activeCountryCode) {
+        addChannel(ch);
+      }
+    });
+
+    return Array.from(seen.values());
+  }, [worldChannels, specialPool, activeCountryCode]);
+
   const orderedWorldChannels = useMemo(
-    () => sortChannelsByFluidity(worldChannels, healthForSorting),
-    [worldChannels, healthForSorting]
+    () => sortChannelsByFluidity(mergedWorldChannels, healthForSorting),
+    [mergedWorldChannels, healthForSorting]
   );
 
   const visibleWorldSlice = useMemo(
@@ -743,7 +791,7 @@ export function UnifiedChannelsPalette({
               }`}
             >
               <span>
-                {flagEmoji(activeCountryCode)} Tous les pays ({countries.length})
+                {flagEmoji(activeCountryCode)} Tous les pays ({enrichedCountries.length})
               </span>
               {showCountryPicker ? (
                 <ChevronUp className="w-4 h-4 shrink-0" />
@@ -893,7 +941,9 @@ export function UnifiedChannelsPalette({
                             <div className="min-w-0 flex-1">
                               <p className="text-sm font-bold text-white truncate">{c.country}</p>
                               <p className="text-xs text-slate-400 font-mono-tabular">
-                                {c.channelCount.toLocaleString('fr-FR')} chaîne(s)
+                                {c.channelCount > 0
+                                  ? `${c.channelCount.toLocaleString('fr-FR')} chaîne(s)`
+                                  : 'Voir les flux disponibles'}
                               </p>
                             </div>
                           </div>
@@ -913,7 +963,7 @@ export function UnifiedChannelsPalette({
                     {countryListVisible < browsableCountries.length && (
                       <button
                         type="button"
-                        onClick={() => setCountryListVisible((v) => v + 40)}
+                        onClick={() => setCountryListVisible((v) => v + 100)}
                         className="w-full min-h-10 px-4 rounded-lg bg-[#111722] hover:bg-white/10 border border-white/15 text-xs font-bold text-cyan-300 transition-colors"
                       >
                         Afficher plus de pays ({browsableCountries.length - countryListVisible} restants)
