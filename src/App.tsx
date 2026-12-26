@@ -22,6 +22,7 @@ import { initTvRemoteNavigation } from '@/src/services/tvRemoteNav';
 import { IdentityImage } from '@/src/components/IdentityImage';
 import { LiveStreamModal } from '@/src/components/LiveStreamModal';
 import { OfflineIndicator } from '@/src/components/OfflineIndicator';
+import { PWAInstallButton } from '@/src/components/PWAInstallButton';
 import {
   UnifiedChannelsPalette,
   type ChannelColumnId,
@@ -335,8 +336,10 @@ export default function App() {
             </nav>
           </div>
 
-          {/* Contrôles droite : VPN & Actualisation des chaînes */}
+          {/* Contrôles droite : Installation accueil, VPN & Actualisation des chaînes */}
           <div className="flex items-center gap-2 overflow-x-auto scroll-fluid no-scrollbar pb-0.5 lg:pb-0 shrink-0">
+            <PWAInstallButton />
+
             <button
               type="button"
               onClick={() => setVpnOpen(true)}
